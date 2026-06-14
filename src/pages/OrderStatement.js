@@ -1,0 +1,177 @@
+import React, { useState, useEffect } from 'react';
+import { collection, onSnapshot, query, orderBy, where } from 'firebase/firestore';
+import { db } from '../firebase';
+import { useAuth } from '../context/AuthContext';
+import * as XLSX from 'xlsx';
+
+export default function OrderStatement() {
+  const { orgId } = useAuth();
+  const [products, setProducts] = useState([]);
+  const [filterGroup, setFilterGroup] = useState('All');
+  const [search, setSearch] = useState('');
+
+  useEffect(() => {
+    if (!orgId) return;
+    const q = query(collection(db, 'products'), where('orgId', '==', orgId), orderBy('name'));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    });
+    return unsubscribe;
+  }, [orgId]);
+
+  // Use minStock as threshold if set, fall back to moq
+  const isLow = (p) => p.minStock != null ? p.stock < p.minStock : p.stock < p.moq;
+  const threshold = (p) => p.minStock != null ? p.minStock : p.moq;
+  // How much to order: bring stock up to threshold
+  const toOrder = (p) => threshold(p) - p.stock;
+
+  const lowProducts = products.filter(isLow);
+  const groups = ['All', ...new Set(lowProducts.map(p => p.group).filter(Boolean))];
+
+  const filtered = lowProducts
+    .filter(p => filterGroup === 'All' || p.group === filterGroup)
+    .filter(p => p.name?.toLowerCase().includes(search.toLowerCase()));
+
+  const totalToOrder = filtered.reduce((sum, p) => sum + toOrder(p), 0);
+
+  const exportToExcel = () => {
+    const rows = filtered.map(p => ({
+      'Product Name': p.name, 'Group': p.group,
+      'Current Stock': p.stock,
+      'Min Stock': p.minStock ?? '(using MOQ)',
+      'MOQ': p.moq,
+      'Quantity to Order': toOrder(p),
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Order Statement');
+    XLSX.writeFile(wb, 'order-statement.xlsx');
+  };
+
+  const urgency = (p) => {
+    if (p.stock === 0) return 'critical';
+    if (p.stock < threshold(p) * 0.25) return 'high';
+    return 'normal';
+  };
+
+  return (
+    <div>
+      <div style={styles.header}>
+        <div>
+          <h1 style={styles.title}>Order Statement</h1>
+          <p style={styles.subtitle}>
+            {lowProducts.length === 0 ? 'All products are above minimum stock' : `${filtered.length} products need restocking`}
+          </p>
+        </div>
+        {lowProducts.length > 0 && (
+          <button onClick={exportToExcel} style={styles.exportBtn}>⬇ Export Excel</button>
+        )}
+      </div>
+
+      {lowProducts.length === 0 ? (
+        <div style={styles.emptyState}>
+          <div style={styles.emptyIcon}>✅</div>
+          <p style={styles.emptyTitle}>All products are above minimum stock</p>
+          <p style={styles.emptySubtitle}>No orders need to be placed right now</p>
+        </div>
+      ) : (
+        <>
+          <div style={styles.cards}>
+            {[
+              { label: 'Products to Restock', value: lowProducts.length, color: '#ef4444', bg: '#fef2f2' },
+              { label: 'Total Units to Order', value: totalToOrder, color: '#f97316', bg: '#fff7ed' },
+              { label: 'Out of Stock', value: products.filter(p => p.stock === 0).length, color: '#dc2626', bg: '#fef2f2' },
+            ].map(card => (
+              <div key={card.label} style={{ ...styles.card, backgroundColor: card.bg }}>
+                <p style={{ ...styles.cardValue, color: card.color }}>{card.value}</p>
+                <p style={styles.cardLabel}>{card.label}</p>
+              </div>
+            ))}
+          </div>
+
+          <div style={styles.filters}>
+            <input type="text" placeholder="Search products..." value={search}
+              onChange={e => setSearch(e.target.value)} style={styles.search} />
+            <div style={styles.groupFilters}>
+              {groups.map(g => (
+                <button key={g} onClick={() => setFilterGroup(g)}
+                  style={filterGroup === g ? styles.groupActive : styles.groupInactive}>{g}</button>
+              ))}
+            </div>
+          </div>
+
+          <div style={styles.tableWrapper}>
+            <table style={styles.table}>
+              <thead>
+                <tr>
+                  {['Product Name', 'Group', 'Current Stock', 'Min Stock', 'MOQ', 'Qty to Order', 'Urgency'].map(h => (
+                    <th key={h} style={styles.th}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map(product => {
+                  const u = urgency(product);
+                  return (
+                    <tr key={product.id} style={styles.tr}>
+                      <td style={styles.tdName}>{product.name}</td>
+                      <td style={styles.td}><span style={styles.groupBadge}>{product.group}</span></td>
+                      <td style={styles.td}><span style={styles.stockLow}>{product.stock}</span></td>
+                      <td style={{ ...styles.td, color: '#64748b' }}>
+                        {product.minStock != null
+                          ? product.minStock
+                          : <span style={{ color: '#94a3b8', fontSize: '12px' }}>using MOQ ({product.moq})</span>}
+                      </td>
+                      <td style={{ ...styles.td, color: '#64748b' }}>{product.moq}</td>
+                      <td style={styles.td}><span style={styles.orderQty}>{toOrder(product)}</span></td>
+                      <td style={styles.td}>
+                        {u === 'critical' && <span style={styles.criticalBadge}>OUT OF STOCK</span>}
+                        {u === 'high' && <span style={styles.highBadge}>CRITICAL</span>}
+                        {u === 'normal' && <span style={styles.normalBadge}>LOW</span>}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filtered.length === 0 && (
+                  <tr><td colSpan="7" style={{ padding: '40px', textAlign: 'center', color: '#94a3b8' }}>No products match your filter</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const styles = {
+  header: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '24px', flexWrap: 'wrap', gap: '12px' },
+  title: { fontSize: '24px', fontWeight: '700', color: '#1e293b', marginBottom: '4px' },
+  subtitle: { fontSize: '14px', color: '#64748b' },
+  exportBtn: { padding: '9px 18px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' },
+  emptyState: { textAlign: 'center', padding: '80px 24px', backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0', boxShadow: '0 1px 4px rgba(0,0,0,0.06)' },
+  emptyIcon: { fontSize: '48px', marginBottom: '16px' },
+  emptyTitle: { fontSize: '18px', fontWeight: '600', color: '#1e293b', marginBottom: '8px' },
+  emptySubtitle: { fontSize: '14px', color: '#64748b' },
+  cards: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '24px' },
+  card: { borderRadius: '10px', padding: '18px 20px', border: '1px solid #e2e8f0' },
+  cardValue: { fontSize: '30px', fontWeight: '800', marginBottom: '4px' },
+  cardLabel: { fontSize: '13px', color: '#64748b' },
+  filters: { display: 'flex', gap: '12px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' },
+  search: { padding: '9px 14px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', borderRadius: '8px', color: '#1e293b', fontSize: '14px', width: '240px', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' },
+  groupFilters: { display: 'flex', gap: '6px', flexWrap: 'wrap' },
+  groupActive: { padding: '7px 16px', borderRadius: '20px', border: 'none', backgroundColor: '#3b82f6', color: '#fff', fontSize: '13px', cursor: 'pointer', fontWeight: '600', boxShadow: '0 2px 8px rgba(59,130,246,0.3)' },
+  groupInactive: { padding: '7px 16px', borderRadius: '20px', border: '1.5px solid #e2e8f0', backgroundColor: '#ffffff', color: '#64748b', fontSize: '13px', cursor: 'pointer' },
+  tableWrapper: { backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0', overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)' },
+  table: { width: '100%', borderCollapse: 'collapse' },
+  th: { padding: '13px 16px', textAlign: 'left', color: '#64748b', fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em', backgroundColor: '#f8fafc', whiteSpace: 'nowrap', borderBottom: '1px solid #e2e8f0' },
+  tr: { borderBottom: '1px solid #f1f5f9', transition: 'all 0.15s ease' },
+  tdName: { padding: '14px 16px', color: '#1e293b', fontSize: '14px', fontWeight: '500' },
+  td: { padding: '14px 16px', color: '#374151', fontSize: '14px' },
+  groupBadge: { backgroundColor: '#eff6ff', color: '#3b82f6', padding: '3px 10px', borderRadius: '20px', fontSize: '12px', fontWeight: '500' },
+  stockLow: { color: '#ef4444', fontWeight: '700', fontSize: '15px', backgroundColor: '#fef2f2', padding: '3px 10px', borderRadius: '6px' },
+  orderQty: { color: '#f97316', fontWeight: '700', fontSize: '15px', backgroundColor: '#fff7ed', padding: '3px 10px', borderRadius: '6px' },
+  criticalBadge: { backgroundColor: '#fef2f2', color: '#dc2626', padding: '3px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: '700', letterSpacing: '0.05em', border: '1px solid #fecaca' },
+  highBadge: { backgroundColor: '#fff7ed', color: '#f97316', padding: '3px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: '700', letterSpacing: '0.05em', border: '1px solid #fed7aa' },
+  normalBadge: { backgroundColor: '#fef9c3', color: '#ca8a04', padding: '3px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: '700', letterSpacing: '0.05em', border: '1px solid #fde047' },
+};
