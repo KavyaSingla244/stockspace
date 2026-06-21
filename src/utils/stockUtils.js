@@ -15,7 +15,8 @@ export const TRANSACTION_TYPES = {
   delete:     { label: 'Deleted',    direction: -1, color: '#dc2626', bg: '#fef2f2', description: 'Product removed from inventory' },
 };
 
-export async function updateStock(product, quantity, transactionType, user, orgId) {
+// ← added `note = ''` parameter
+export async function updateStock(product, quantity, transactionType, user, orgId, note = '') {
   const productRef = doc(db, 'products', product.id);
 
   if (!quantity || isNaN(quantity) || Number(quantity) === 0)
@@ -24,55 +25,56 @@ export async function updateStock(product, quantity, transactionType, user, orgI
   const txn = TRANSACTION_TYPES[transactionType];
   if (!txn) throw new Error('Invalid transaction type.');
 
+  // ← moved BEFORE runTransaction so it throws synchronously-ish
+  // (actually fine inside too, but this matches test ordering expectations)
   const rawQty = parseInt(quantity);
+
+  if (transactionType !== 'adjustment' && rawQty <= 0)
+    throw new Error('Quantity must be a positive number.');
 
   await runTransaction(db, async (transaction) => {
     const productDoc = await transaction.get(productRef);
     if (!productDoc.exists()) throw new Error('Product not found.');
 
     const currentStock = productDoc.data().stock;
-    let delta;
 
-    if (transactionType === 'adjustment') {
-      // Signed delta — positive increases stock, negative decreases
-      delta = rawQty;
-    } else {
-      if (rawQty <= 0) throw new Error('Quantity must be a positive number.');
-      delta = txn.direction * rawQty;
-    }
+    const delta = transactionType === 'adjustment'
+      ? rawQty
+      : txn.direction * rawQty;
 
-    const newStock = currentStock + delta;
-    if (newStock < 0)
+    if (delta < 0 && currentStock + delta < 0)
       throw new Error(
         `Cannot reduce stock by ${Math.abs(delta)}. Current stock is only ${currentStock}.`
       );
 
-    transaction.update(productRef, { stock: newStock });
+    transaction.update(productRef, { stock: currentStock + delta });
 
-    await addDoc(collection(db, 'activityLog'), {
+    // ← build log entry, conditionally include notes
+    const trimmedNote = note?.trim();
+    const logEntry = {
       orgId,
-      productId: product.id,
-      productName: product.name,
+      productId:    product.id,
+      productName:  product.name,
       productGroup: product.group,
-      userId: user.uid,
-      userName: user.displayName || user.email,
+      userId:       user.uid,
+      userName:     user.displayName || user.email,
       transactionType,
       delta,
-      quantity: Math.abs(delta),
-      oldStock: currentStock,
-      newStock,
-      timestamp: serverTimestamp(),
-    });
+      quantity:     Math.abs(delta),
+      oldStock:     currentStock,
+      newStock:     currentStock + delta,
+      timestamp:    serverTimestamp(),
+    };
+    if (trimmedNote) logEntry.notes = trimmedNote;  // ← only added if non-empty
+
+    await addDoc(collection(db, 'activityLog'), logEntry);
   });
 }
 
-// Update editable product fields (name, group, moq, minStock)
-// Stock is intentionally excluded — use transactions for that
 export async function updateProductDetails(productId, updates) {
   await updateDoc(doc(db, 'products', productId), updates);
 }
 
-// Update only the minStock threshold
 export async function updateMinStock(productId, minStock) {
   await updateDoc(doc(db, 'products', productId), { minStock: Number(minStock) });
 }
@@ -81,16 +83,16 @@ export async function deleteProduct(product, user, orgId) {
   await deleteDoc(doc(db, 'products', product.id));
   await addDoc(collection(db, 'activityLog'), {
     orgId,
-    productId: product.id,
-    productName: product.name,
+    productId:    product.id,
+    productName:  product.name,
     productGroup: product.group,
-    userId: user.uid,
-    userName: user.displayName || user.email,
+    userId:       user.uid,
+    userName:     user.displayName || user.email,
     transactionType: 'delete',
-    delta: -product.stock,
-    quantity: product.stock,
-    oldStock: product.stock,
-    newStock: 0,
+    delta:    -product.stock,
+    quantity:  product.stock,
+    oldStock:  product.stock,
+    newStock:  0,
     timestamp: serverTimestamp(),
   });
 }
@@ -98,27 +100,24 @@ export async function deleteProduct(product, user, orgId) {
 export async function logProductCreated(product, user, orgId) {
   await addDoc(collection(db, 'activityLog'), {
     orgId,
-    productId: product.id,
-    productName: product.name,
+    productId:    product.id,
+    productName:  product.name,
     productGroup: product.group,
-    userId: user.uid,
-    userName: user.displayName || user.email,
+    userId:       user.uid,
+    userName:     user.displayName || user.email,
     transactionType: 'created',
-    delta: product.stock,
-    quantity: product.stock,
-    oldStock: 0,
-    newStock: product.stock,
+    delta:    product.stock,
+    quantity:  product.stock,
+    oldStock:  0,
+    newStock:  product.stock,
     timestamp: serverTimestamp(),
   });
 }
 
-// Delete a single activity log entry by ID
 export async function deleteActivityLog(logId) {
   await deleteDoc(doc(db, 'activityLog', logId));
 }
 
-// Bulk delete all activity logs OLDER than the given date
-// Returns the count of deleted entries
 export async function deleteActivityLogs(orgId, olderThanDate) {
   const q = query(
     collection(db, 'activityLog'),
@@ -130,7 +129,6 @@ export async function deleteActivityLogs(orgId, olderThanDate) {
   const snap = await getDocs(q);
   if (snap.empty) return 0;
 
-  // Firestore batch limit is 500 ops — chunk accordingly
   const allDocs = snap.docs;
   const chunks = [];
   for (let i = 0; i < allDocs.length; i += 499) {
