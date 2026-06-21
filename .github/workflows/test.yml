@@ -1,0 +1,39 @@
+name: Tests
+
+# Run this workflow whenever code is pushed to main, or a pull request
+# targets main. This is the entire trigger — no Firebase, no deployment,
+# completely separate from how the app gets hosted.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Run Jest test suite
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Get the code onto GitHub's temporary machine
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install Node.js — match this to whatever version you run locally.
+      #    Run `node -v` on your machine and update this if it differs.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      # 3. Install dependencies exactly as defined in package-lock.json
+      - name: Install dependencies
+        run: npm ci
+
+      # 4. Run the full test suite once (not in watch mode) with coverage.
+      #    CI=true also makes react-scripts treat warnings as non-interactive.
+      - name: Run tests
+        run: npm test -- --coverage --watchAll=false
+        env:
+          CI: true
