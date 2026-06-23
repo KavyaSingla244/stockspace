@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   collection, query, orderBy, where,
   getDocs, limit, startAfter, Timestamp
@@ -6,7 +6,7 @@ import {
 import { db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
 import { TRANSACTION_TYPES } from '../utils/stockUtils';
-import  printTable  from '../utils/printUtils';
+import printTable from '../utils/printUtils';
 import * as XLSX from 'xlsx';
 
 const PAGE_SIZE = 50;
@@ -20,11 +20,11 @@ const DATE_PRESETS = [
 ];
 
 const SORT_OPTIONS = [
-  { key: 'timestamp', label: 'Time',       icon: '🕐' },
-  { key: 'delta',     label: 'Change',     icon: '↕️' },
-  { key: 'oldStock',  label: 'Old Stock',  icon: '📦' },
-  { key: 'newStock',  label: 'New Stock',  icon: '📬' },
-  { key: 'userName',  label: 'User',       icon: '👤' },
+  { key: 'timestamp', label: 'Time',      icon: '🕐' },
+  { key: 'delta',     label: 'Change',    icon: '↕️' },
+  { key: 'oldStock',  label: 'Old Stock', icon: '📦' },
+  { key: 'newStock',  label: 'New Stock', icon: '📬' },
+  { key: 'userName',  label: 'User',      icon: '👤' },
 ];
 
 function getDateThreshold(preset) {
@@ -40,7 +40,6 @@ function getDateThreshold(preset) {
 
 function sortLogs(logs, sortKey, sortDir) {
   if (!sortKey || sortKey === 'timestamp') {
-    // timestamp is already desc from Firestore; flip if asc requested
     return sortDir === 'asc' ? [...logs].reverse() : logs;
   }
   return [...logs].sort((a, b) => {
@@ -52,6 +51,268 @@ function sortLogs(logs, sortKey, sortDir) {
     return 0;
   });
 }
+
+// ── NL Search via Gemini ──────────────────────────────────────────────────────
+async function interpretNLQuery(nlQuery, users, orgId) {
+  const key = process.env.REACT_APP_GEMINI_API_KEY;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
+
+  const validTypes   = Object.keys(TRANSACTION_TYPES).join(', ');
+  const validPresets = DATE_PRESETS.map(p => p.value).join(', ');
+  const userList     = users.filter(u => u !== 'All').join(', ') || 'none known';
+
+// Add "isRelevant" to the JSON schema in the prompt:
+const prompt = `You are a filter interpreter for an inventory management activity log app.
+Your ONLY job is to extract filter parameters from inventory-related queries.
+
+Valid transaction types: ${validTypes}
+Valid date presets: ${validPresets}
+Known users: ${userList}
+
+Query: "${nlQuery}"
+
+First, decide: is this query related to inventory, stock, sales, products, transactions, or activity logs?
+If NO — set isRelevant to false and leave all other fields as defaults.
+If YES — extract the filters.
+
+Respond ONLY with valid JSON, no markdown:
+{
+  "isRelevant": true,
+  "search": "",
+  "filterTypes": [],
+  "filterUser": "All",
+  "datePreset": "month",
+  "sortKey": "timestamp",
+  "sortDir": "desc",
+  "interpretation": "one plain English sentence, max 12 words"
+}
+
+Rules:
+- "sales" or "sold" → filterTypes: ["sale"]
+- "write-offs" or "writeoffs" or "expired" → filterTypes: ["writeoff"]
+- "restocks" or "received" → filterTypes: ["restock"]
+- "returns" → filterTypes: ["return"]
+- "adjustments" → filterTypes: ["adjustment"]
+- "most" or "largest" → sortKey: "delta", sortDir: "desc"
+- "least" or "smallest" → sortKey: "delta", sortDir: "asc"
+- "last week" → datePreset: "week", "last month" → "month", "today" → "day"
+- "by [name]" → match against known users case-insensitively
+- product name mentioned → put it in search`;
+
+// replace the fetch call in interpretNLQuery:
+let res;
+for (let attempt = 0; attempt < 2; attempt++) {
+  res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 300,
+        thinkingConfig: { thinkingBudget: 0 },
+      },
+    }),
+  });
+  if (res.ok) break;
+  if (attempt === 0) await new Promise(r => setTimeout(r, 1500)); // wait 1.5s then retry
+}
+
+if (!res.ok) throw new Error(`Gemini ${res.status}`);
+
+  if (!res.ok) throw new Error(`Gemini ${res.status}`);
+  const data = await res.json();
+  const raw  = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const match = raw.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error('No JSON in Gemini response');
+  return JSON.parse(match[0]);
+}
+
+// ── NL Search Bar component ───────────────────────────────────────────────────
+function NLSearchBar({ users, onApply, onClear, isMobile }) {
+  const [nlInput, setNlInput]           = useState('');
+  const [interpreting, setInterpreting] = useState(false);
+  const [error, setError]               = useState('');
+  const [interpretation, setInterpretation] = useState('');
+  const [hasApplied, setHasApplied]     = useState(false);
+  const inputRef = useRef(null);
+
+const handleSubmit = async () => {
+  const q = nlInput.trim();
+  if (!q) return;
+  setInterpreting(true); setError(''); setInterpretation('');
+  try {
+    const result = await interpretNLQuery(q, users);
+
+    // ← relevance gate
+    if (!result.isRelevant) {
+      setError("This doesn't look like an inventory query — try something like \"sales last week\" or \"write-offs by Rahul\".");
+      return;
+    }
+
+    onApply(result);
+    setInterpretation(result.interpretation || '');
+    setHasApplied(true);
+} catch (err) {
+  // Gemini 503 = temporarily overloaded, not a code bug
+  const is503 = err.message?.includes('503');
+  setError(
+    is503
+      ? 'Gemini is temporarily busy — wait a few seconds and try again.'
+      : 'Could not interpret query — try rephrasing or use manual filters.'
+  );
+  console.error('NL search error:', err);
+}
+};
+  const handleClear = () => {
+    setNlInput(''); setInterpretation(''); setError('');
+    setHasApplied(false);
+    onClear();
+    inputRef.current?.focus();
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter') handleSubmit();
+    if (e.key === 'Escape') handleClear();
+  };
+
+  return (
+    <div style={nlStyles.wrapper}>
+      {/* Input row */}
+      <div style={nlStyles.inputRow}>
+        <span style={nlStyles.aiIcon}>✨</span>
+        <input
+          ref={inputRef}
+          type="text"
+          value={nlInput}
+          onChange={e => { setNlInput(e.target.value); if (hasApplied) { setInterpretation(''); setHasApplied(false); } }}
+          onKeyDown={handleKeyDown}
+          placeholder='Ask in plain English — e.g. "who sold the most last week" or "write-offs by Rahul"'
+          style={{ ...nlStyles.input, fontSize: isMobile ? '16px' : '14px' }}
+          disabled={interpreting}
+        />
+        {nlInput && (
+          <button onClick={handleClear} style={nlStyles.clearBtn} title="Clear AI search">✕</button>
+        )}
+        <button
+          onClick={handleSubmit}
+          disabled={interpreting || !nlInput.trim()}
+          style={interpreting || !nlInput.trim() ? nlStyles.searchBtnDisabled : nlStyles.searchBtn}
+        >
+          {interpreting ? '...' : 'Search'}
+        </button>
+      </div>
+
+      {/* Transparency tag — shows what AI interpreted */}
+      {interpretation && !error && (
+        <div style={nlStyles.interpretationTag}>
+          <span style={nlStyles.aiLabel}>AI interpreted:</span>
+          <span style={nlStyles.interpretationText}>{interpretation}</span>
+          <button onClick={handleClear} style={nlStyles.clearFilterBtn}>Clear AI filters</button>
+        </div>
+      )}
+
+      {/* Error state */}
+      {error && (
+        <div style={nlStyles.errorTag}>
+          <span>⚠️ {error}</span>
+          <button onClick={() => setError('')} style={nlStyles.dismissBtn}>✕</button>
+        </div>
+      )}
+
+      {/* Loading state */}
+      {interpreting && (
+        <div style={nlStyles.loadingTag}>
+          <span style={nlStyles.loadingDot} />
+          Asking Gemini to interpret your query…
+        </div>
+      )}
+    </div>
+  );
+}
+
+const nlStyles = {
+  wrapper: {
+    backgroundColor: '#fafbff',
+    border: '1.5px solid #c7d2fe',
+    borderRadius: '12px',
+    padding: '14px 16px',
+    display: 'flex', flexDirection: 'column', gap: '10px',
+  },
+  inputRow: {
+    display: 'flex', alignItems: 'center', gap: '10px',
+  },
+  aiIcon: { fontSize: '18px', flexShrink: 0 },
+  input: {
+    flex: 1,
+    padding: '10px 14px',
+    border: '1.5px solid #e0e7ff',
+    borderRadius: '8px',
+    backgroundColor: '#ffffff',
+    color: '#1e293b',
+    outline: 'none',
+    fontFamily: 'inherit',
+    fontWeight: '500',
+  },
+  clearBtn: {
+    background: 'none', border: 'none',
+    color: '#94a3b8', fontSize: '16px',
+    cursor: 'pointer', padding: '4px 8px',
+    flexShrink: 0,
+  },
+  searchBtn: {
+    padding: '10px 20px',
+    backgroundColor: '#6366f1', color: '#ffffff',
+    border: 'none', borderRadius: '8px',
+    fontSize: '14px', fontWeight: '700',
+    cursor: 'pointer', flexShrink: 0,
+    boxShadow: '0 4px 12px rgba(99,102,241,0.3)',
+  },
+  searchBtnDisabled: {
+    padding: '10px 20px',
+    backgroundColor: '#c7d2fe', color: '#ffffff',
+    border: 'none', borderRadius: '8px',
+    fontSize: '14px', cursor: 'not-allowed', flexShrink: 0,
+  },
+  interpretationTag: {
+    display: 'flex', alignItems: 'center', gap: '10px',
+    backgroundColor: '#eef2ff', border: '1px solid #c7d2fe',
+    borderRadius: '8px', padding: '10px 14px',
+    fontSize: '13px', flexWrap: 'wrap',
+  },
+  aiLabel: {
+    fontWeight: '800', color: '#4f46e5', flexShrink: 0, fontSize: '13px',
+  },
+  interpretationText: { color: '#374151', flex: 1, fontWeight: '500' },
+  clearFilterBtn: {
+    padding: '5px 14px',
+    backgroundColor: '#ffffff', border: '1.5px solid #c7d2fe',
+    color: '#6366f1', borderRadius: '8px',
+    fontSize: '12px', fontWeight: '700',
+    cursor: 'pointer', flexShrink: 0,
+  },
+  errorTag: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+    backgroundColor: '#fef2f2', border: '1px solid #fecaca',
+    borderRadius: '8px', padding: '10px 14px',
+    fontSize: '13px', color: '#dc2626', fontWeight: '500',
+  },
+  dismissBtn: {
+    background: 'none', border: 'none',
+    color: '#dc2626', cursor: 'pointer',
+    fontSize: '15px', padding: '0 4px',
+  },
+  loadingTag: {
+    display: 'flex', alignItems: 'center', gap: '10px',
+    fontSize: '13px', color: '#6366f1', fontStyle: 'italic', fontWeight: '500',
+  },
+  loadingDot: {
+    width: '10px', height: '10px', borderRadius: '50%',
+    backgroundColor: '#6366f1', display: 'inline-block',
+    flexShrink: 0,
+  },
+};
+// ─────────────────────────────────────────────────────────────────────────────
 
 export default function ActivityLog() {
   const { orgId } = useAuth();
@@ -75,6 +336,21 @@ export default function ActivityLog() {
   const [datePreset, setDatePreset]   = useState('month');
   const [sortKey, setSortKey]         = useState('timestamp');
   const [sortDir, setSortDir]         = useState('desc');
+
+  // Apply all AI-interpreted filters at once
+  const handleNLApply = useCallback((result) => {
+    if (result.search      !== undefined) setSearch(result.search);
+    if (result.filterTypes !== undefined) setFilterTypes(result.filterTypes);
+    if (result.filterUser  !== undefined) setFilterUser(result.filterUser);
+    if (result.datePreset  !== undefined) setDatePreset(result.datePreset);
+    if (result.sortKey     !== undefined) setSortKey(result.sortKey);
+    if (result.sortDir     !== undefined) setSortDir(result.sortDir);
+  }, []);
+
+  const handleNLClear = useCallback(() => {
+    setSearch(''); setFilterTypes([]); setFilterUser('All');
+    setDatePreset('month'); setSortKey('timestamp'); setSortDir('desc');
+  }, []);
 
   const buildQuery = useCallback((cursor = null) => {
     const threshold = getDateThreshold(datePreset);
@@ -121,7 +397,6 @@ export default function ActivityLog() {
   };
 
   useEffect(() => { fetchFirstPage(); }, [fetchFirstPage]);
-  useEffect(() => { setSearch(''); setFilterTypes([]); setFilterUser('All'); }, [datePreset]);
 
   const toggleType = (type) =>
     setFilterTypes(prev => prev.includes(type) ? prev.filter(t => t !== type) : [...prev, type]);
@@ -157,47 +432,46 @@ export default function ActivityLog() {
     XLSX.utils.book_append_sheet(wb, ws, 'Activity Log');
     XLSX.writeFile(wb, 'activity-log.xlsx');
   };
-const printLog = () => {
-  printTable({
-    title: 'Activity Log',
-    subtitle: `Period: ${DATE_PRESETS.find(p => p.value === datePreset)?.label} · ${filtered.length} entries`,
-    columns: ['Time', 'Product', 'Group', 'Type', 'Change', 'Old Stock', 'New Stock', 'User'],
-    rows: filtered.map(l => {
-      const txn = TRANSACTION_TYPES[l.transactionType];
-      const delta = l.delta;
-      return [
-        l.timestamp?.toDate().toLocaleString() || '—',
-        l.productName,
-        l.productGroup || '—',
-        txn?.label || l.transactionType,
-        { value: delta > 0 ? `+${delta}` : delta, style: `color:${delta > 0 ? '#16a34a' : delta < 0 ? '#ef4444' : '#64748b'};font-weight:700;` },
-        { value: l.oldStock, style: 'color:#94a3b8;' },
-        { value: l.newStock, style: 'font-weight:600;' },
-        l.userName || '—',
-      ];
-    }),
-    styles: { colWidths: ['18%', '16%', '10%', '12%', '8%', '8%', '8%', '12%'] },
-  });
-};
 
-const ActionButtons = ({ mobile }) => (
-  <div style={{ display: 'flex', gap: '8px' }}>
-    <button onClick={exportToExcel} style={mobile ? mobileStyles.exportBtn : styles.exportBtn}>
-      ⬇ {mobile ? 'Export' : 'Export Excel'}
-    </button>
-    <button onClick={printLog} style={mobile ? mobileStyles.printBtn : styles.printBtn}>
-      🖨️ Print
-    </button>
-  </div>
-);
+  const printLog = () => {
+    printTable({
+      title: 'Activity Log',
+      subtitle: `Period: ${DATE_PRESETS.find(p => p.value === datePreset)?.label} · ${filtered.length} entries`,
+      columns: ['Time', 'Product', 'Group', 'Type', 'Change', 'Old Stock', 'New Stock', 'User'],
+      rows: filtered.map(l => {
+        const txn = TRANSACTION_TYPES[l.transactionType];
+        const delta = l.delta;
+        return [
+          l.timestamp?.toDate().toLocaleString() || '—',
+          l.productName,
+          l.productGroup || '—',
+          txn?.label || l.transactionType,
+          { value: delta > 0 ? `+${delta}` : delta, style: `color:${delta > 0 ? '#16a34a' : delta < 0 ? '#ef4444' : '#64748b'};font-weight:700;` },
+          { value: l.oldStock, style: 'color:#94a3b8;' },
+          { value: l.newStock, style: 'font-weight:600;' },
+          l.userName || '—',
+        ];
+      }),
+      styles: { colWidths: ['18%', '16%', '10%', '12%', '8%', '8%', '8%', '12%'] },
+    });
+  };
 
-  // Sort indicator helper
+  const ActionButtons = ({ mobile }) => (
+    <div style={{ display: 'flex', gap: '8px' }}>
+      <button onClick={exportToExcel} style={mobile ? mobileStyles.exportBtn : styles.exportBtn}>
+        ⬇ {mobile ? 'Export' : 'Export Excel'}
+      </button>
+      <button onClick={printLog} style={mobile ? mobileStyles.printBtn : styles.printBtn}>
+        🖨️ Print
+      </button>
+    </div>
+  );
+
   const SortIcon = ({ col }) => {
     if (sortKey !== col) return <span style={{ color: '#cbd5e1', marginLeft: '4px' }}>⇅</span>;
     return <span style={{ color: '#3b82f6', marginLeft: '4px' }}>{sortDir === 'asc' ? '↑' : '↓'}</span>;
   };
 
-  // ── Mobile log card ──────────────────────────────────────────────────────────
   const MobileLogCard = ({ log }) => {
     const txn = TRANSACTION_TYPES[log.transactionType];
     const delta = log.delta;
@@ -218,10 +492,7 @@ const ActionButtons = ({ mobile }) => (
           </span>
         </div>
         <div style={mobileStyles.metaRow}>
-          <span style={{
-            ...mobileStyles.delta,
-            color: delta > 0 ? '#16a34a' : delta < 0 ? '#ef4444' : '#64748b',
-          }}>
+          <span style={{ ...mobileStyles.delta, color: delta > 0 ? '#16a34a' : delta < 0 ? '#ef4444' : '#64748b' }}>
             {delta > 0 ? `+${delta}` : delta}
           </span>
           <span style={mobileStyles.stockFlow}>{log.oldStock} → {log.newStock}</span>
@@ -234,7 +505,6 @@ const ActionButtons = ({ mobile }) => (
     );
   };
 
-  // ── Mobile sort bar ──────────────────────────────────────────────────────────
   const MobileSortBar = () => (
     <div style={mobileStyles.sortSection}>
       <p style={mobileStyles.filterSectionLabel}>Sort by</p>
@@ -242,14 +512,10 @@ const ActionButtons = ({ mobile }) => (
         {SORT_OPTIONS.map(opt => {
           const isActive = sortKey === opt.key;
           return (
-            <button
-              key={opt.key}
-              onClick={() => handleSortClick(opt.key)}
-              style={{
-                ...mobileStyles.sortPill,
-                ...(isActive ? mobileStyles.sortPillActive : {}),
-              }}
-            >
+            <button key={opt.key} onClick={() => handleSortClick(opt.key)} style={{
+              ...mobileStyles.sortPill,
+              ...(isActive ? mobileStyles.sortPillActive : {}),
+            }}>
               {opt.icon} {opt.label}
               {isActive && <span style={{ marginLeft: '4px' }}>{sortDir === 'asc' ? '↑' : '↓'}</span>}
             </button>
@@ -259,9 +525,20 @@ const ActionButtons = ({ mobile }) => (
     </div>
   );
 
-  // ── Mobile filters panel ─────────────────────────────────────────────────────
   const MobileFilters = () => (
     <div style={mobileStyles.filtersWrapper}>
+
+      {/* ← NL Search — sits above manual filters */}
+      <div>
+        <p style={mobileStyles.filterSectionLabel}>✨ AI Search</p>
+        <NLSearchBar
+          users={users}
+          onApply={handleNLApply}
+          onClear={handleNLClear}
+          isMobile={true}
+        />
+      </div>
+
       <input
         type="text"
         placeholder="Search products…"
@@ -335,7 +612,7 @@ const ActionButtons = ({ mobile }) => (
               {loading ? 'Loading…' : `${filtered.length} of ${logs.length} entries`}
             </p>
           </div>
-         <ActionButtons mobile={true} />
+          <ActionButtons mobile={true} />
         </div>
 
         <MobileFilters />
@@ -381,10 +658,28 @@ const ActionButtons = ({ mobile }) => (
             {loading ? 'Loading...' : `Showing ${filtered.length} of ${logs.length} loaded entries`}
           </p>
         </div>
-       <ActionButtons mobile={false} />
+        <ActionButtons mobile={false} />
       </div>
 
       <div style={styles.filtersWrapper}>
+
+        {/* ← NL Search — sits above manual filters on desktop too */}
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+            <span style={styles.filterLabel}>✨ AI Search</span>
+            <span style={styles.aiHint}>powered by Gemini · pre-fills filters below</span>
+          </div>
+          <NLSearchBar
+            users={users}
+            onApply={handleNLApply}
+            onClear={handleNLClear}
+            isMobile={false}
+          />
+        </div>
+
+        {/* Divider */}
+        <div style={styles.filterDivider} />
+
         <input
           type="text"
           placeholder="Search products... (within loaded entries)"
@@ -451,16 +746,15 @@ const ActionButtons = ({ mobile }) => (
           <table style={styles.table}>
             <thead>
               <tr>
-                {/* Sortable column headers */}
                 {[
-                  { label: 'Time',       key: 'timestamp' },
-                  { label: 'Product',    key: null },
-                  { label: 'Group',      key: null },
-                  { label: 'Type',       key: null },
-                  { label: 'Change',     key: 'delta' },
-                  { label: 'Old Stock',  key: 'oldStock' },
-                  { label: 'New Stock',  key: 'newStock' },
-                  { label: 'User',       key: 'userName' },
+                  { label: 'Time',      key: 'timestamp' },
+                  { label: 'Product',   key: null },
+                  { label: 'Group',     key: null },
+                  { label: 'Type',      key: null },
+                  { label: 'Change',    key: 'delta' },
+                  { label: 'Old Stock', key: 'oldStock' },
+                  { label: 'New Stock', key: 'newStock' },
+                  { label: 'User',      key: 'userName' },
                 ].map(({ label, key }) => (
                   <th
                     key={label}
@@ -542,6 +836,7 @@ const mobileStyles = {
   title: { fontSize: '20px', fontWeight: '700', color: '#1e293b', marginBottom: '2px' },
   subtitle: { fontSize: '13px', color: '#94a3b8' },
   exportBtn: { padding: '8px 14px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer', flexShrink: 0 },
+  printBtn: { padding: '8px 14px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer' },
   filtersWrapper: { margin: '0 16px 12px', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '14px', display: 'flex', flexDirection: 'column', gap: '12px' },
   search: { width: '100%', boxSizing: 'border-box', padding: '10px 14px', backgroundColor: '#f8fafc', border: '1.5px solid #e2e8f0', borderRadius: '8px', color: '#1e293b', fontSize: '16px' },
   filterSectionLabel: { fontSize: '11px', fontWeight: '700', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '7px' },
@@ -567,20 +862,18 @@ const mobileStyles = {
   emptyState: { padding: '60px 20px', textAlign: 'center', color: '#94a3b8', backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0' },
   loadMore: { width: '100%', padding: '12px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '10px', fontSize: '14px', fontWeight: '500', cursor: 'pointer' },
   loadMoreDisabled: { width: '100%', padding: '12px', backgroundColor: '#f8fafc', border: '1.5px solid #e2e8f0', color: '#94a3b8', borderRadius: '10px', fontSize: '14px', cursor: 'not-allowed' },
-  printBtn: {
-  padding: '8px 14px', backgroundColor: '#ffffff',
-  border: '1.5px solid #e2e8f0', color: '#475569',
-  borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer',
-},
 };
 
-// ── Desktop styles (unchanged) ────────────────────────────────────────────────
+// ── Desktop styles ────────────────────────────────────────────────────────────
 const styles = {
   header: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '24px', flexWrap: 'wrap', gap: '12px' },
   title: { fontSize: '24px', fontWeight: '700', color: '#1e293b', marginBottom: '4px' },
   subtitle: { fontSize: '14px', color: '#64748b' },
   exportBtn: { padding: '9px 18px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' },
+  printBtn: { padding: '9px 18px', backgroundColor: '#ffffff', border: '1.5px solid #e2e8f0', color: '#475569', borderRadius: '8px', fontSize: '13px', fontWeight: '500', cursor: 'pointer', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' },
   filtersWrapper: { display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '16px', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '14px 16px' },
+  aiHint: { fontSize: '11px', color: '#94a3b8', fontStyle: 'italic' },
+  filterDivider: { borderTop: '1px solid #f1f5f9', margin: '2px 0' },
   search: { padding: '9px 14px', backgroundColor: '#f8fafc', border: '1.5px solid #e2e8f0', borderRadius: '8px', color: '#1e293b', fontSize: '14px', width: '300px', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' },
   filterRow: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
   filterLabel: { fontSize: '12px', fontWeight: '600', color: '#64748b', whiteSpace: 'nowrap', minWidth: '44px' },
@@ -604,10 +897,4 @@ const styles = {
   loadMoreBtnDisabled: { padding: '10px 24px', backgroundColor: '#f8fafc', border: '1.5px solid #e2e8f0', color: '#94a3b8', borderRadius: '8px', fontSize: '13px', cursor: 'not-allowed' },
   loadMoreHint: { fontSize: '12px', color: '#94a3b8' },
   allLoadedHint: { textAlign: 'center', padding: '16px 0', fontSize: '12px', color: '#cbd5e1' },
-  printBtn: {
-  padding: '9px 18px', backgroundColor: '#ffffff',
-  border: '1.5px solid #e2e8f0', color: '#475569',
-  borderRadius: '8px', fontSize: '13px', fontWeight: '500',
-  cursor: 'pointer', boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
-},
 };

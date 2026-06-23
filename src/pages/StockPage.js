@@ -14,7 +14,7 @@ const ROLE_TRANSACTIONS = {
   manager: ['restock', 'sale', 'writeoff', 'return', 'adjustment'],
 };
 
-function EditProductModal({ product, onClose }) {
+function EditProductModal({ product, orgId, onClose }) {
   const [name, setName]         = useState(product.name);
   const [group, setGroup]       = useState(product.group);
   const [moq, setMoq]           = useState(product.moq);
@@ -44,7 +44,7 @@ function EditProductModal({ product, onClose }) {
       updates.costPrice = costPrice !== '' ? Number(costPrice) : null;
       updates.supplier = supplier.trim() || null;
 
-      await updateProductDetails(product.id, updates);
+await updateProductDetails(product.id, updates, orgId);
       onClose();
     } catch (err) {
       setError('Failed to update product. Try again.');
@@ -940,7 +940,7 @@ export default function StockPage() {
       )}
 
       {showAddModal && <AddProductModal onClose={() => setShowAddModal(false)} orgId={orgId} />}
-      {editProduct && <EditProductModal product={editProduct} onClose={() => setEditProduct(null)} />}
+{editProduct && <EditProductModal product={editProduct} orgId={orgId} onClose={() => setEditProduct(null)} />}
       {historyProduct && (
         <ProductHistory
           product={historyProduct}

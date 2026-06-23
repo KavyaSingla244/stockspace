@@ -71,8 +71,17 @@ export async function updateStock(product, quantity, transactionType, user, orgI
   });
 }
 
-export async function updateProductDetails(productId, updates) {
+
+export async function updateProductDetails(productId, updates, orgId) {
   await updateDoc(doc(db, 'products', productId), updates);
+
+  if (updates.name && orgId) {
+    try {
+      await syncProductNameInLogs(productId, updates.name, orgId);
+    } catch (err) {
+      console.error('syncProductNameInLogs failed:', err.message, err.code);
+    }
+  }
 }
 
 export async function updateMinStock(productId, minStock) {
@@ -142,4 +151,27 @@ export async function deleteActivityLogs(orgId, olderThanDate) {
   }
 
   return allDocs.length;
+}
+
+export async function syncProductNameInLogs(productId, newName, orgId) {
+  // Query uses the existing composite index: orgId ASC + productId ASC + timestamp DESC
+  const q = query(
+    collection(db, 'activityLog'),
+    where('orgId',     '==', orgId),
+    where('productId', '==', productId)
+  );
+
+  const snap = await getDocs(q);
+  if (snap.empty) return;
+
+  // Batch in chunks of 499 to respect Firestore limit
+  const chunks = [];
+  for (let i = 0; i < snap.docs.length; i += 499)
+    chunks.push(snap.docs.slice(i, i + 499));
+
+  for (const chunk of chunks) {
+    const batch = writeBatch(db);
+    chunk.forEach(d => batch.update(d.ref, { productName: newName }));
+    await batch.commit();
+  }
 }
