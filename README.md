@@ -1,6 +1,6 @@
 # StockSpace
 
-> Multi-tenant inventory management SaaS — real-time stock tracking, AI-powered demand forecasting, role-based access, and print-ready reporting. Built with React + Firebase.
+> Multi-tenant inventory management SaaS with a **multi-agent LLM pipeline** for natural-language search and demand forecasting — real-time stock tracking, role-based access, and print-ready reporting. Built with React + Firebase + Gemini.
 
 **[Live Demo](https://stock-manager-b22c0.web.app)** · **[Repository](https://github.com/KavyaSingla244/stockspace)**
 
@@ -12,7 +12,7 @@ Most businesses in India track inventory in WhatsApp messages, paper registers, 
 
 The tools that do exist fall into two categories: **too simple** (basic add/subtract with no audit trail, no roles, no analytics) or **too expensive and complex** (Zoho Inventory, Tally, Vyapar — built for accountants, not shop floor staff, and priced per user per month).
 
-StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcement, a tamper-proof audit trail, and AI-powered forecasting — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
+StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcement, a tamper-proof audit trail, and an **agentic AI layer** for forecasting and search — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
 
 ### What makes it different
 
@@ -22,6 +22,7 @@ StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcemen
 | Audit trail | ❌ last write wins, no history | ✅ immutable log, every change attributed to a user |
 | Low-stock alerting | ❌ generic threshold or none | ✅ per-product `minStock` separate from supplier MOQ |
 | Demand forecasting | ❌ none | ✅ Gemini AI predicts days-to-stockout from 14-day history |
+| Natural language search | ❌ none | ✅ multi-agent pipeline with self-critique and validation |
 | Mobile experience | ❌ squeezed desktop table | ✅ purpose-built card layouts for every page |
 | Data isolation | ❌ shared database, no tenancy | ✅ true multi-tenant — orgs are cryptographically isolated |
 | Transaction types | ❌ add / subtract | ✅ Sale, Restock, Write-off, Return, Adjustment — each tracked separately so analytics are meaningful |
@@ -63,7 +64,7 @@ StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcemen
 | Frontend | React.js, CSS-in-JS, PWA |
 | Database | Firebase Firestore (real-time, NoSQL) |
 | Auth | Firebase Auth — email/password, Google & GitHub OAuth |
-| AI | Google Gemini 1.5 Flash — demand forecasting, NL search |
+| AI / LLM Orchestration | Google Gemini 1.5 Flash — multi-agent pipeline, structured JSON output, prompt engineering, response validation |
 | File Processing | SheetJS — client-side Excel import/export |
 | Charts | Recharts |
 | Testing | Jest (fully mocked Firestore — no live DB calls) |
@@ -74,10 +75,45 @@ StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcemen
 
 ## Features
 
-### AI Features (Gemini API)
-- **Demand Forecasting** — predicts days until stockout per product using 14-day sales history; recommends order quantities; results cached in Firestore for 24h so Gemini is called at most once per product per day
-- **Natural Language Activity Search** — type "who sold the most last week" or "write-offs by Rahul" and the AI pre-populates all filters automatically; shows an "AI interpreted this as…" transparency tag; manual filters remain fully editable after
-- **AI Order Quantities** — Order Statement shows AI-suggested restock qty alongside the min-stock-based qty; user can override per product; final totals update instantly
+### AI Features (Gemini API) — Multi-Agent Architecture
+
+StockSpace's AI search isn't a single prompt-and-pray API call — it's a **tiered, multi-agent pipeline** with self-correction and validation built in, designed the way a production LLM feature actually needs to work: fast by default, thorough when it matters, and never silently wrong.
+
+```
+User query
+    │
+    ▼
+┌─────────────┐   off-topic / ambiguous → clarify or reject
+│ Gatekeeper  │   (classifies intent, zero execution knowledge — security boundary)
+└──────┬──────┘
+       │ valid inventory query
+       ▼
+  ┌─────────┐              ┌──────────────────────────────┐
+  │  Quick  │  low conf.   │            Deep               │
+  │ (1 call)│ ───────────► │  Coordinator → plans tool use │
+  └────┬────┘              │  Specialist  → extracts filters│
+       │                   │  Critic      → reviews & sends │
+       │                   │                back for revision│
+       │                   │              (up to 2 rounds)   │
+       │                   │  Validator   → final sanity check│
+       │                   └────────────┬──────────────────┘
+       ▼                                ▼
+              Filters applied to UI, with confidence + interpretation shown
+```
+
+- **Gatekeeper agent** — isolated classification call with no execution knowledge, so a prompt-injected query can't be tricked into acting, only into being (correctly) rejected
+- **Quick tier** — single-call filter extraction with a confidence score; low-confidence results auto-suggest escalating to Deep instead of silently guessing
+- **Deep tier** — Coordinator plans which specialist tools a query needs → Filter Specialist extracts structured parameters → Critic agent reviews the output against the original query and can send it back for revision (up to 2 rounds) → Validator agent performs a final logic check before anything touches the UI
+- **Closed-vocabulary grounding** — the Specialist is given the org's actual known product groups and users at inference time, so it can only select from what's real instead of hallucinating a category that doesn't exist
+- **Live agent progress UI** — Deep tier streams each agent's status (running / done / flagged) to the user in real time, not just a spinner
+- **Transparency by design** — every AI-applied filter set shows an "AI interpreted this as…" tag with confidence level and tier used; all filters remain fully manually editable afterward
+- **Session-level response caching** — identical queries are served from cache instead of re-hitting the model, with separate TTLs per agent tier (Gatekeeper 10 min, Quick 5 min, Deep 24h — deep results are the most expensive to recompute)
+- **Structured output enforcement** — every agent is constrained to a strict JSON schema with defensive multi-pass parsing, so a malformed model response degrades gracefully instead of crashing the UI
+
+### Demand Forecasting
+- Predicts days until stockout per product using 14-day sales history; recommends order quantities
+- Results cached in Firestore for 24h so Gemini is called at most once per product per day regardless of how many users are active
+- AI-suggested restock quantities shown alongside min-stock-based quantities in the Order Statement; user can override per product
 
 ### Core Inventory
 - **5 transaction types** — Restock, Sale, Write-off, Return, Adjustment — each with correct direction, color coding, and audit trail entry
@@ -113,6 +149,12 @@ StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcemen
 ---
 
 ## Architecture Decisions
+
+**Multi-agent over single-prompt** — a single "extract filters from this query" call has no way to catch its own mistakes. Splitting classification (Gatekeeper), planning (Coordinator), extraction (Specialist), review (Critic), and final validation (Validator) into isolated agents means each has one job, failures are attributable to a specific stage, and the Critic loop catches errors — like a hallucinated product category — before they ever reach the UI.
+
+**Tiered inference (Quick vs. Deep)** — not every query needs a 5-agent review loop. Quick tier optimizes for latency on simple queries and self-reports confidence; only low-confidence or genuinely ambiguous queries escalate to the full Deep pipeline. This is a cost- and latency-aware design choice, not just a feature toggle.
+
+**Closed-vocabulary grounding to prevent hallucination** — LLMs asked to categorize free text will confidently invent a category if you let them. Passing the org's real product groups and usernames into the prompt at inference time — and instructing the model to fall back rather than guess when there's no match — is a concrete hallucination-mitigation technique, not just prompt polish.
 
 **`minStock` vs `MOQ`** — MOQ is a supplier constraint (minimum you must order). It has no relationship to when stock is "low." Conflating them, as most simple tools do, produces incorrect alerts. `minStock` is a separate per-product operational threshold with MOQ as fallback.
 
@@ -201,10 +243,11 @@ src/
     ├── stockUtils.test.js
     ├── analyticsUtils.js       # sales/revenue/margin calculations
     ├── analyticsUtils.test.js
+    ├── aiPipeline.js           # multi-agent orchestration: Gatekeeper → Coordinator → Specialist → Critic → Validator
     ├── forecastUtils.js        # Gemini API, 24h Firestore cache
     └── printUtils.js           # shared browser print utility
 ```
 
 ---
 
-*Built with React, Firebase, and Gemini. Tested with Jest. Designed for real businesses.*
+*Built with React, Firebase, and a multi-agent Gemini pipeline. Tested with Jest. Designed for real businesses.*
