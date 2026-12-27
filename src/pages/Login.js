@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { signInWithEmailAndPassword, sendPasswordResetEmail, signInWithPopup } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db, googleProvider, githubProvider } from '../firebase';
+import { auth, googleProvider, githubProvider } from '../firebase';
+import { provisionAccount } from '../utils/accountUtils';
 import { Link } from 'react-router-dom';
 
 const TICKER_ITEMS = [
@@ -112,12 +112,11 @@ function OAuthBtn({ icon, label, onClick }) {
   );
 }
 
+// First sign-in with Google/GitHub from the login page: give the account its
+// own organisation (as admin). People joining a team use their invite link,
+// which goes through the signup page instead.
 async function createUserDocIfNew(user) {
-  const ref = doc(db, 'users', user.uid);
-  const snap = await getDoc(ref);
-  if (!snap.exists()) {
-    await setDoc(ref, { email: user.email, name: user.displayName || '', role: 'staff', orgId: null, createdAt: new Date() });
-  }
+  await provisionAccount(user);
 }
 
 // Human-readable messages for Firebase auth error codes

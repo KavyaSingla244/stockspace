@@ -3,8 +3,8 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import '@testing-library/jest-dom';
 import AddProductModal from './AddProductModal';
 import { useAuth } from '../context/AuthContext';
-import { collection, addDoc, writeBatch, doc, query, where, getDocs } from 'firebase/firestore';
-import { logProductCreated } from '../utils/stockUtils';
+import { collection, query, where, getDocs } from 'firebase/firestore';
+import { createProducts } from '../utils/stockUtils';
 import * as XLSX from 'xlsx';
 
 // Mock collaborators so this file tests AddProductModal in isolation —
@@ -14,13 +14,10 @@ jest.mock('../firebase');
 
 jest.mock('../context/AuthContext', () => ({ useAuth: jest.fn() }));
 
-jest.mock('../utils/stockUtils', () => ({ logProductCreated: jest.fn() }));
+jest.mock('../utils/stockUtils', () => ({ createProducts: jest.fn() }));
 
 jest.mock('firebase/firestore', () => ({
   collection: jest.fn(),
-  addDoc: jest.fn(),
-  writeBatch: jest.fn(),
-  doc: jest.fn(),
   query: jest.fn(),
   where: jest.fn(),
   getDocs: jest.fn(),
@@ -46,12 +43,10 @@ beforeEach(() => {
   jest.resetAllMocks();
   useAuth.mockReturnValue({ currentUser: baseUser });
   collection.mockImplementation((_db, name) => ({ __col: name }));
-  doc.mockImplementation((...args) => ({ __doc: args }));
   query.mockImplementation((...args) => ({ __query: args }));
   where.mockImplementation((...args) => ({ __where: args }));
   getDocs.mockResolvedValue({ empty: true, docs: [] }); // default: no duplicates anywhere
-  addDoc.mockResolvedValue({ id: 'new-product-id' });
-  logProductCreated.mockResolvedValue(undefined);
+  createProducts.mockResolvedValue(['new-product-id']);
   global.FileReader = FakeFileReader;
 });
 
@@ -82,7 +77,7 @@ describe('manual entry validation', () => {
     render(<AddProductModal onClose={jest.fn()} orgId="org-1" />);
     fireEvent.click(screen.getByText('Add Product'));
     expect(screen.getByText('Name, group, stock, and MOQ are required.')).toBeInTheDocument();
-    expect(addDoc).not.toHaveBeenCalled();
+    expect(createProducts).not.toHaveBeenCalled();
   });
 
   test('rejects negative stock or MOQ', () => {
@@ -90,6 +85,14 @@ describe('manual entry validation', () => {
     fillRequiredManualFields({ stock: '-5' });
     fireEvent.click(screen.getByText('Add Product'));
     expect(screen.getByText('Stock and MOQ must be valid non-negative numbers.')).toBeInTheDocument();
+  });
+
+  test('rejects fractional stock', () => {
+    render(<AddProductModal onClose={jest.fn()} orgId="org-1" />);
+    fillRequiredManualFields({ stock: '2.5' });
+    fireEvent.click(screen.getByText('Add Product'));
+    expect(screen.getByText('Stock must be a whole number.')).toBeInTheDocument();
+    expect(createProducts).not.toHaveBeenCalled();
   });
 
   test('rejects an invalid Min Stock value', () => {
@@ -116,19 +119,12 @@ describe('manual entry — happy path', () => {
     fillRequiredManualFields({ name: 'Widget', group: 'Hardware', stock: '10', moq: '5' });
     fireEvent.click(screen.getByText('Add Product'));
 
-    await waitFor(() => expect(addDoc).toHaveBeenCalled());
+    await waitFor(() => expect(createProducts).toHaveBeenCalled());
 
-    const [, payload] = addDoc.mock.calls[0];
-    expect(payload).toMatchObject({ orgId: 'org-1', name: 'Widget', group: 'Hardware', stock: 10, moq: 5 });
-    expect(payload).not.toHaveProperty('minStock');
-    expect(payload).not.toHaveProperty('costPrice');
-    expect(payload).not.toHaveProperty('supplier');
-
-    expect(logProductCreated).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'new-product-id', name: 'Widget' }),
-      baseUser,
-      'org-1'
-    );
+    const [[payload], user, org] = createProducts.mock.calls[0];
+    expect(payload).toEqual({ name: 'Widget', group: 'Hardware', stock: 10, moq: 5 });
+    expect(user).toBe(baseUser);
+    expect(org).toBe('org-1');
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
@@ -140,8 +136,8 @@ describe('manual entry — happy path', () => {
     fireEvent.change(screen.getByPlaceholderText('e.g. Reliance Fresh Wholesale'), { target: { value: 'Acme Co' } });
     fireEvent.click(screen.getByText('Add Product'));
 
-    await waitFor(() => expect(addDoc).toHaveBeenCalled());
-    const [, payload] = addDoc.mock.calls[0];
+    await waitFor(() => expect(createProducts).toHaveBeenCalled());
+    const [[payload]] = createProducts.mock.calls[0];
     expect(payload).toMatchObject({ minStock: 4, costPrice: 99, supplier: 'Acme Co' });
   });
 });
@@ -156,7 +152,7 @@ describe('manual entry — duplicate detection', () => {
     await waitFor(() =>
       expect(screen.getByText(/A product named "Widget" already exists/)).toBeInTheDocument()
     );
-    expect(addDoc).not.toHaveBeenCalled();
+    expect(createProducts).not.toHaveBeenCalled();
   });
 
   test('"Add Anyway" creates the product despite the duplicate warning', async () => {
@@ -169,7 +165,7 @@ describe('manual entry — duplicate detection', () => {
 
     fireEvent.click(screen.getByText('Add Anyway'));
 
-    await waitFor(() => expect(addDoc).toHaveBeenCalled());
+    await waitFor(() => expect(createProducts).toHaveBeenCalled());
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
@@ -183,7 +179,7 @@ describe('manual entry — duplicate detection', () => {
     fireEvent.click(screen.getByText('Cancel'));
 
     expect(screen.queryByText(/already exists/)).not.toBeInTheDocument();
-    expect(addDoc).not.toHaveBeenCalled();
+    expect(createProducts).not.toHaveBeenCalled();
   });
 });
 
@@ -250,9 +246,6 @@ describe('excel import — bulk duplicate detection and commit', () => {
 
   test('imports directly when there are no duplicates', async () => {
     getDocs.mockResolvedValue({ docs: [] }); // org has no existing products
-    const batchSet = jest.fn();
-    const batchCommit = jest.fn().mockResolvedValue(undefined);
-    writeBatch.mockReturnValue({ set: batchSet, commit: batchCommit });
 
     const onClose = jest.fn();
     jest.useFakeTimers();
@@ -263,9 +256,9 @@ describe('excel import — bulk duplicate detection and commit', () => {
 
     fireEvent.click(screen.getByText('Import 1 Products'));
 
-    await waitFor(() => expect(batchCommit).toHaveBeenCalledTimes(1));
-    expect(batchSet).toHaveBeenCalledTimes(1);
-    expect(logProductCreated).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(createProducts).toHaveBeenCalledTimes(1));
+    expect(createProducts.mock.calls[0][0]).toHaveLength(1);
+    expect(createProducts.mock.calls[0][2]).toBe('org-1');
     await waitFor(() => expect(screen.getByText(/imported successfully/)).toBeInTheDocument());
 
     jest.advanceTimersByTime(1500);
@@ -273,15 +266,12 @@ describe('excel import — bulk duplicate detection and commit', () => {
     jest.useRealTimers();
   });
 
-  test('splits large imports into 499-sized batches', async () => {
+  test('hands large imports to createProducts in one call (it does the batching)', async () => {
     const manyProducts = Array.from({ length: 600 }, (_, i) => ({
       name: `Product ${i}`, group: 'Hardware', stock: 1, moq: 1,
     }));
     XLSX.utils.sheet_to_json.mockReturnValue(manyProducts);
     getDocs.mockResolvedValue({ docs: [] });
-    const batchSet = jest.fn();
-    const batchCommit = jest.fn().mockResolvedValue(undefined);
-    writeBatch.mockReturnValue({ set: batchSet, commit: batchCommit });
 
     const { container } = render(<AddProductModal onClose={jest.fn()} orgId="org-1" />);
     fireEvent.click(screen.getByText('Import from Excel'));
@@ -290,7 +280,16 @@ describe('excel import — bulk duplicate detection and commit', () => {
 
     fireEvent.click(screen.getByText('Import 600 Products'));
 
-    await waitFor(() => expect(batchCommit).toHaveBeenCalledTimes(2)); // 499 + 101
-    expect(writeBatch).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(createProducts).toHaveBeenCalledTimes(1));
+    expect(createProducts.mock.calls[0][0]).toHaveLength(600);
   }, 10000);
+
+  test('flags rows with fractional stock instead of importing them', async () => {
+    XLSX.utils.sheet_to_json.mockReturnValue([{ name: 'Rice', group: 'Grains', stock: 2.5, moq: 1 }]);
+    const { container } = render(<AddProductModal onClose={jest.fn()} orgId="org-1" />);
+    fireEvent.click(screen.getByText('Import from Excel'));
+    uploadFile(container);
+    await waitFor(() => expect(screen.getByText(/Row 2: stock must be a whole number/)).toBeInTheDocument());
+    expect(createProducts).not.toHaveBeenCalled();
+  });
 });

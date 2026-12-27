@@ -1,7 +1,6 @@
 import {
-  doc, runTransaction, collection, addDoc, serverTimestamp,
-  deleteDoc, updateDoc, writeBatch, query, where,
-  orderBy, getDocs, Timestamp
+  doc, runTransaction, collection, serverTimestamp,
+  updateDoc, writeBatch, query, where, getDocs,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 
@@ -19,6 +18,10 @@ export const TRANSACTION_TYPES = {
 // transaction: either both land or neither does. The log write goes through
 // `transaction.set` (not `addDoc`), so a transaction retry under contention
 // cannot leave duplicate or orphaned log entries.
+//
+// The product's `lastLogId` points at the new entry. firestore.rules uses it
+// to reject any stock change that doesn't come with a matching log entry, so
+// this guarantee holds even for clients that skip this function.
 export async function updateStock(product, quantity, transactionType, user, orgId, note = '') {
   const productRef = doc(db, 'products', product.id);
 
@@ -40,6 +43,7 @@ export async function updateStock(product, quantity, transactionType, user, orgI
     if (!productDoc.exists()) throw new Error('Product not found.');
 
     const currentStock = productDoc.data().stock;
+    const logRef = doc(collection(db, 'activityLog'));
 
     const delta = transactionType === 'adjustment'
       ? rawQty
@@ -50,7 +54,7 @@ export async function updateStock(product, quantity, transactionType, user, orgI
         `Cannot reduce stock by ${Math.abs(delta)}. Current stock is only ${currentStock}.`
       );
 
-    transaction.update(productRef, { stock: currentStock + delta });
+    transaction.update(productRef, { stock: currentStock + delta, lastLogId: logRef.id });
 
     const logEntry = {
       orgId,
@@ -68,7 +72,7 @@ export async function updateStock(product, quantity, transactionType, user, orgI
     };
     if (trimmedNote) logEntry.notes = trimmedNote;
 
-    transaction.set(doc(collection(db, 'activityLog')), logEntry);
+    transaction.set(logRef, logEntry);
   });
 }
 
@@ -119,53 +123,50 @@ export async function deleteProduct(product, user, orgId) {
   });
 }
 
-export async function logProductCreated(product, user, orgId) {
-  await addDoc(collection(db, 'activityLog'), {
-    orgId,
-    productId:    product.id,
-    productName:  product.name,
-    productGroup: product.group,
-    userId:       user.uid,
-    userName:     user.displayName || user.email,
-    transactionType: 'created',
-    delta:    product.stock,
-    quantity:  product.stock,
-    oldStock:  0,
-    newStock:  product.stock,
-    timestamp: serverTimestamp(),
-  });
-}
+// Firestore allows 500 writes per batch; each product takes two (product +
+// its "created" log entry), so 249 products per batch keeps both together.
+export const PRODUCTS_PER_BATCH = 249;
 
-export async function deleteActivityLog(logId) {
-  await deleteDoc(doc(db, 'activityLog', logId));
-}
-
-export async function deleteActivityLogs(orgId, olderThanDate) {
-  const q = query(
-    collection(db, 'activityLog'),
-    where('orgId', '==', orgId),
-    where('timestamp', '<=', Timestamp.fromDate(olderThanDate)),
-    orderBy('timestamp', 'desc')
-  );
-
-  const snap = await getDocs(q);
-  if (snap.empty) return 0;
-
-  const allDocs = snap.docs;
-  const chunks = [];
-  for (let i = 0; i < allDocs.length; i += 499) {
-    chunks.push(allDocs.slice(i, i + 499));
+// Creates products together with their "created" audit entries. Each product
+// is committed in the same batch as its log entry, so a product can never
+// exist without the record of who added it.
+export async function createProducts(products, user, orgId) {
+  for (const p of products) {
+    if (!Number.isInteger(p.stock) || p.stock < 0)
+      throw new Error(`Stock for "${p.name}" must be a whole number of 0 or more.`);
   }
 
-  for (const chunk of chunks) {
+  const ids = [];
+  for (let i = 0; i < products.length; i += PRODUCTS_PER_BATCH) {
     const batch = writeBatch(db);
-    chunk.forEach(d => batch.delete(d.ref));
+    for (const product of products.slice(i, i + PRODUCTS_PER_BATCH)) {
+      const productRef = doc(collection(db, 'products'));
+      const logRef = doc(collection(db, 'activityLog'));
+      batch.set(productRef, { ...product, orgId, createdAt: new Date(), lastLogId: logRef.id });
+      batch.set(logRef, {
+        orgId,
+        productId:    productRef.id,
+        productName:  product.name,
+        productGroup: product.group,
+        userId:       user.uid,
+        userName:     user.displayName || user.email,
+        transactionType: 'created',
+        delta:    product.stock,
+        quantity: product.stock,
+        oldStock: 0,
+        newStock: product.stock,
+        timestamp: serverTimestamp(),
+      });
+      ids.push(productRef.id);
+    }
     await batch.commit();
   }
-
-  return allDocs.length;
+  return ids;
 }
 
+// The activity log is append-only (enforced in firestore.rules). The one edit
+// allowed is refreshing the denormalised product name, and the rules check it
+// against the product's actual current name.
 export async function syncProductNameInLogs(productId, newName, orgId) {
   // Query uses the existing composite index: orgId ASC + productId ASC + timestamp DESC
   const q = query(

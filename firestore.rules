@@ -1,0 +1,227 @@
+rules_version = '2';
+
+// StockSpace Firestore Security Rules
+//
+// These rules are the app's backend: the client is untrusted, and every
+// tenant, role and audit-trail guarantee in the README is enforced here.
+// Tests live in rules-tests/ and run against the Firestore emulator in CI.
+//
+// Data model
+//   organizations/{orgId}   name, ownerId
+//   users/{uid}             name, email, role (admin|manager|viewer), orgId
+//   invites/{inviteId}      email, orgId, orgName, role, invitedBy   (id is a random, unguessable token)
+//   products/{productId}    orgId, name, group, stock, moq, ..., lastLogId
+//   activityLog/{logId}     orgId, productId, userId, transactionType, delta, oldStock, newStock, timestamp
+//   forecasts/{orgId_productId}  orgId, productId, result, cachedAt
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ────────────────────────────────────────────────────────────
+    function signedIn() { return request.auth != null; }
+
+    function userPath(uid)       { return /databases/$(database)/documents/users/$(uid); }
+    function orgPath(orgId)      { return /databases/$(database)/documents/organizations/$(orgId); }
+    function invitePath(id)      { return /databases/$(database)/documents/invites/$(id); }
+    function productPath(id)     { return /databases/$(database)/documents/products/$(id); }
+    function logPath(id)         { return /databases/$(database)/documents/activityLog/$(id); }
+
+    function hasProfile() { return signedIn() && exists(userPath(request.auth.uid)); }
+    function me()         { return get(userPath(request.auth.uid)).data; }
+
+    function inOrg(orgId)    { return hasProfile() && me().orgId == orgId; }
+    function isAdmin(orgId)  { return inOrg(orgId) && me().role == 'admin'; }
+    function canEdit(orgId)  { return inOrg(orgId) && me().role in ['admin', 'manager']; }
+
+    function authEmail() { return request.auth.token.get('email', '').lower(); }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function isRole(r)             { return r in ['admin', 'manager', 'viewer']; }
+    function isText(s, maxLen)     { return s is string && s.size() > 0 && s.size() <= maxLen; }
+    function isNonNegInt(n)        { return n is int && n >= 0; }
+
+    // ── Organizations ──────────────────────────────────────────────────────
+    match /organizations/{orgId} {
+      allow get: if inOrg(orgId);
+
+      // Only a brand-new account may found an org, and only in the same batch
+      // that creates its own admin profile pointing at that org.
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['name', 'ownerId', 'createdAt'])
+        && isText(request.resource.data.name, 100)
+        && request.resource.data.ownerId == request.auth.uid
+        && !exists(userPath(request.auth.uid))
+        && getAfter(userPath(request.auth.uid)).data.orgId == orgId
+        && getAfter(userPath(request.auth.uid)).data.role == 'admin';
+
+      allow update: if isAdmin(orgId)
+        && changedOnly(['name'])
+        && isText(request.resource.data.name, 100);
+
+      allow delete: if isAdmin(orgId) && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ── Users ──────────────────────────────────────────────────────────────
+    match /users/{uid} {
+      allow get: if signedIn()
+        && (request.auth.uid == uid || inOrg(resource.data.orgId));
+      allow list: if inOrg(resource.data.orgId);
+
+      // A user creates only their own profile, and only by one of two paths:
+      //  1. founding a new org (as its admin), in the same batch as the org, or
+      //  2. accepting an invite, which fixes the org and role and is consumed
+      //     (deleted) in the same batch so it can't be reused.
+      // Nobody can pick their own role or join an arbitrary org.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasAll(['name', 'email', 'role', 'orgId'])
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'orgId', 'createdAt', 'inviteId'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 100
+        && isRole(request.resource.data.role)
+        && request.resource.data.orgId is string
+        && (foundingNewOrg() || acceptingInvite());
+
+      function foundingNewOrg() {
+        let orgId = request.resource.data.orgId;
+        return request.resource.data.role == 'admin'
+          && !('inviteId' in request.resource.data)
+          && !exists(orgPath(orgId))
+          && getAfter(orgPath(orgId)).data.ownerId == request.auth.uid;
+      }
+
+      function acceptingInvite() {
+        let inviteId = request.resource.data.get('inviteId', '');
+        let invite = get(invitePath(inviteId)).data;
+        return inviteId is string && inviteId.size() > 0
+          && exists(invitePath(inviteId))
+          && authEmail() != ''
+          && invite.email == authEmail()
+          && invite.orgId == request.resource.data.orgId
+          && invite.role == request.resource.data.role
+          && !existsAfter(invitePath(inviteId));
+      }
+
+      allow update: if signedIn() && (
+        // Anyone may rename themselves — nothing else.
+        (request.auth.uid == uid
+          && changedOnly(['name'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() <= 100)
+        ||
+        // Admins may change another member's role within their own org.
+        (request.auth.uid != uid
+          && isAdmin(resource.data.orgId)
+          && changedOnly(['role'])
+          && isRole(request.resource.data.role))
+      );
+
+      // Leave the org yourself, or be removed by an admin of your org.
+      // Removing the profile revokes all data access, because every rule
+      // below resolves membership through this document.
+      allow delete: if signedIn()
+        && (request.auth.uid == uid || isAdmin(resource.data.orgId));
+    }
+
+    // ── Invites ────────────────────────────────────────────────────────────
+    match /invites/{inviteId} {
+      // The id is a random 20-char token shared only via the invite link, so
+      // knowing it is the capability: the signup page reads it before an
+      // account exists, to show who it's for. Listing is limited to admins,
+      // so invites can't be enumerated.
+      allow get:  if true;
+      allow list: if isAdmin(resource.data.orgId);
+
+      allow create: if isAdmin(request.resource.data.orgId)
+        && request.resource.data.keys().hasOnly(['email', 'orgId', 'orgName', 'role', 'invitedBy', 'createdAt'])
+        && request.resource.data.get('orgName', '') is string
+        && request.resource.data.get('orgName', '').size() <= 100
+        && isText(request.resource.data.email, 254)
+        && request.resource.data.email == request.resource.data.email.lower()
+        && isRole(request.resource.data.role)
+        && request.resource.data.invitedBy == request.auth.uid;
+
+      // Revoked by an admin, or consumed by the invitee when they join.
+      allow delete: if isAdmin(resource.data.orgId)
+        || (signedIn() && authEmail() != '' && resource.data.email == authEmail());
+
+      allow update: if false;
+    }
+
+    // ── Products ───────────────────────────────────────────────────────────
+    match /products/{productId} {
+      allow read: if inOrg(resource.data.orgId);
+
+      allow create: if canEdit(request.resource.data.orgId)
+        && isText(request.resource.data.name, 200)
+        && isNonNegInt(request.resource.data.stock);
+
+      // Stock can only change together with a matching audit-log entry,
+      // created in the same transaction and referenced by `lastLogId`.
+      // Every other field may change freely (except the tenant).
+      allow update: if canEdit(resource.data.orgId)
+        && request.resource.data.orgId == resource.data.orgId
+        && isNonNegInt(request.resource.data.stock)
+        && (request.resource.data.stock == resource.data.stock || stockChangeIsLogged());
+
+      function stockChangeIsLogged() {
+        let logId = request.resource.data.get('lastLogId', '');
+        let entry = getAfter(logPath(logId)).data;
+        return logId is string && logId.size() > 0
+          && !exists(logPath(logId))
+          && existsAfter(logPath(logId))
+          && entry.productId == productId
+          && entry.orgId == resource.data.orgId
+          && entry.oldStock == resource.data.stock
+          && entry.newStock == request.resource.data.stock;
+      }
+
+      allow delete: if isAdmin(resource.data.orgId);
+    }
+
+    // ── Activity log (append-only) ─────────────────────────────────────────
+    match /activityLog/{logId} {
+      allow read: if inOrg(resource.data.orgId);
+
+      // Entries are attributed to the caller and stamped with server time —
+      // neither can be forged.
+      allow create: if canEdit(request.resource.data.orgId)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.timestamp == request.time
+        && request.resource.data.productId is string
+        && request.resource.data.transactionType in
+             ['restock', 'sale', 'writeoff', 'return', 'adjustment', 'created', 'delete']
+        && request.resource.data.newStock == request.resource.data.oldStock + request.resource.data.delta;
+
+      // The only permitted edit is refreshing the denormalised product name,
+      // and only to the product's actual current name. Quantities, users and
+      // timestamps can never be rewritten.
+      allow update: if canEdit(resource.data.orgId)
+        && changedOnly(['productName'])
+        && request.resource.data.productName == get(productPath(resource.data.productId)).data.name;
+
+      allow delete: if false;
+    }
+
+    // ── AI forecast cache ──────────────────────────────────────────────────
+    match /forecasts/{forecastId} {
+      // Doc id is `${orgId}_${productId}`, so access can be checked even for
+      // a cache miss (where `resource` is null).
+      function ownForecast() {
+        return hasProfile() && forecastId.split('_')[0] == me().orgId;
+      }
+
+      allow get: if ownForecast();
+
+      allow create, update: if ownForecast()
+        && request.resource.data.orgId == me().orgId
+        && forecastId == request.resource.data.orgId + '_' + request.resource.data.productId;
+
+      allow list, delete: if false;
+    }
+
+    // Everything else is denied by default.
+  }
+}

@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { collection, addDoc, writeBatch, doc, query, where, getDocs } from 'firebase/firestore';
+import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
-import { logProductCreated } from '../utils/stockUtils';
+import { createProducts } from '../utils/stockUtils';
 import * as XLSX from 'xlsx';
 
 export default function AddProductModal({ onClose, orgId }) {
@@ -44,6 +44,9 @@ export default function AddProductModal({ onClose, orgId }) {
     if (isNaN(stock) || isNaN(moq) || Number(stock) < 0 || Number(moq) < 0) {
       setError('Stock and MOQ must be valid non-negative numbers.'); return;
     }
+    if (!Number.isInteger(Number(stock))) {
+      setError('Stock must be a whole number.'); return;
+    }
     if (minStock !== '' && (isNaN(minStock) || Number(minStock) < 0)) {
       setError('Min Stock must be a valid non-negative number.'); return;
     }
@@ -66,19 +69,16 @@ export default function AddProductModal({ onClose, orgId }) {
     setLoading(true); setWarning('');
     try {
       const productData = {
-        orgId,
         name: name.trim(),
         group: group.trim(),
         stock: Number(stock),
         moq: Number(moq),
-        createdAt: new Date(),
       };
       if (minStock !== '')   productData.minStock   = Number(minStock);
       if (costPrice !== '')  productData.costPrice  = Number(costPrice);
       if (supplier.trim())   productData.supplier   = supplier.trim();
 
-      const docRef = await addDoc(collection(db, 'products'), productData);
-      await logProductCreated({ id: docRef.id, ...productData }, currentUser, orgId);
+      await createProducts([productData], currentUser, orgId);
       onClose();
     } catch { setError('Failed to add product. Try again.'); }
     finally { setLoading(false); }
@@ -106,6 +106,7 @@ export default function AddProductModal({ onClose, orgId }) {
             errors.push(`Row ${i + 2}: missing required fields (name, group, stock, moq).`); return;
           }
           if (isNaN(stock) || isNaN(moq)) { errors.push(`Row ${i + 2}: stock and MOQ must be numbers.`); return; }
+          if (!Number.isInteger(Number(stock)) || Number(stock) < 0) { errors.push(`Row ${i + 2}: stock must be a whole number of 0 or more.`); return; }
           const entry = { name: String(name).trim(), group: String(group).trim(), stock: Number(stock), moq: Number(moq) };
           if (minSt !== undefined && !isNaN(minSt)) entry.minStock = Number(minSt);
           if (cp !== undefined && !isNaN(cp))        entry.costPrice = Number(cp);
@@ -129,17 +130,7 @@ export default function AddProductModal({ onClose, orgId }) {
     if (products.length === 0) return;
     setImporting(true); setImportError(''); setDuplicateWarnings([]);
     try {
-      const chunks = [];
-      for (let i = 0; i < products.length; i += 499) chunks.push(products.slice(i, i + 499));
-      for (const chunk of chunks) {
-        const refs = chunk.map(() => doc(collection(db, 'products')));
-        const batch = writeBatch(db);
-        chunk.forEach((product, i) => batch.set(refs[i], { ...product, orgId, createdAt: new Date() }));
-        await batch.commit();
-        for (let i = 0; i < chunk.length; i++) {
-          await logProductCreated({ id: refs[i].id, ...chunk[i] }, currentUser, orgId);
-        }
-      }
+      await createProducts(products, currentUser, orgId);
       setImportSuccess(`${products.length} products imported successfully.`);
       setPreview([]);
       setTimeout(() => onClose(), 1500);

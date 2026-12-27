@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { createUserWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
-import { doc, setDoc, getDoc, collection } from 'firebase/firestore';
-import { auth, db, googleProvider, githubProvider } from '../firebase';
-import { Link } from 'react-router-dom';
+import { createUserWithEmailAndPassword, signInWithPopup, getAdditionalUserInfo, signOut } from 'firebase/auth';
+import { auth, googleProvider, githubProvider } from '../firebase';
+import { Link, useSearchParams } from 'react-router-dom';
+import { provisionAccount, getInvite, InviteError } from '../utils/accountUtils';
 
 function useIsMobile() {
   const [v, setV] = useState(() => window.innerWidth < 768);
@@ -14,7 +14,7 @@ function useIsMobile() {
   return v;
 }
 
-function FloatInput({ id, label, type, value, onChange, placeholder }) {
+function FloatInput({ id, label, type, value, onChange, placeholder, readOnly = false }) {
   const [focused, setFocused] = useState(false);
   const lifted = focused || value.length > 0;
   return (
@@ -29,7 +29,7 @@ function FloatInput({ id, label, type, value, onChange, placeholder }) {
       }}>{label}</label>
       <input
         id={id} type={type} value={value} onChange={onChange}
-        placeholder={focused ? placeholder : ''} required
+        placeholder={focused ? placeholder : ''} required readOnly={readOnly}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         style={{
           width: '100%', boxSizing: 'border-box',
@@ -67,20 +67,23 @@ function OAuthBtn({ icon, label, onClick, loading }) {
   );
 }
 
-async function handleOAuthNewUser(user) {
-  const userRef = doc(db, 'users', user.uid);
-  const snap = await getDoc(userRef);
-  if (!snap.exists()) {
-    const orgRef = doc(collection(db, 'organizations'));
-    await setDoc(orgRef, {
-      name: `${user.displayName || user.email}'s Organisation`,
-      ownerId: user.uid, createdAt: new Date(),
-    });
-    await setDoc(userRef, {
-      name: user.displayName || '', email: user.email,
-      role: 'admin', orgId: orgRef.id, createdAt: new Date(),
-    });
+// Signs in with a popup, then creates the Firestore profile. If provisioning
+// fails (e.g. the invite is for a different email), a just-created login is
+// deleted again so the person can retry cleanly instead of being left signed
+// in with no organisation.
+async function oauthSignup(provider, inviteId) {
+  const r = await signInWithPopup(auth, provider);
+  try {
+    await provisionAccount(r.user, { inviteId });
+  } catch (err) {
+    if (getAdditionalUserInfo(r)?.isNewUser) await r.user.delete().catch(() => signOut(auth));
+    else await signOut(auth);
+    throw err;
   }
+}
+
+function roleLabel(role) {
+  return role ? role[0].toUpperCase() + role.slice(1) : '';
 }
 
 export default function Signup() {
@@ -95,20 +98,41 @@ export default function Signup() {
   const [error, setError] = useState('');
   const [btnHover, setBtnHover] = useState(false);
 
+  // Invite links look like /signup?invite=<id>. The invite fixes the org,
+  // role and email; firestore.rules enforces the same on the server.
+  const [searchParams] = useSearchParams();
+  const inviteId = searchParams.get('invite');
+  const [invite, setInvite] = useState(null);
+  const [inviteState, setInviteState] = useState(inviteId ? 'loading' : 'none');
+
+  useEffect(() => {
+    if (!inviteId) return;
+    let cancelled = false;
+    getInvite(inviteId)
+      .then(inv => {
+        if (cancelled) return;
+        if (inv) { setInvite(inv); setEmail(inv.email); setInviteState('valid'); }
+        else setInviteState('invalid');
+      })
+      .catch(() => { if (!cancelled) setInviteState('invalid'); });
+    return () => { cancelled = true; };
+  }, [inviteId]);
+
   const handleSignup = async (e) => {
     e.preventDefault(); setError('');
-    if (!orgName.trim() || !name.trim() || !email.trim() || !password.trim()) { setError('All fields are required.'); return; }
+    if ((!invite && !orgName.trim()) || !name.trim() || !email.trim() || !password.trim()) { setError('All fields are required.'); return; }
     if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
     if (password !== confirm) { setError('Passwords do not match.'); return; }
     setLoading(true);
+    let result;
     try {
-      const result = await createUserWithEmailAndPassword(auth, email, password);
-      const uid = result.user.uid;
-      const orgRef = doc(collection(db, 'organizations'));
-      await setDoc(orgRef, { name: orgName.trim(), ownerId: uid, createdAt: new Date() });
-      await setDoc(doc(db, 'users', uid), { name: name.trim(), email: email.trim(), role: 'admin', orgId: orgRef.id, createdAt: new Date() });
+      result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      await provisionAccount(result.user, { name: name.trim(), orgName: orgName.trim(), inviteId: invite?.id });
     } catch (err) {
-      if (err.code === 'auth/email-already-in-use') setError('This email is already registered. Please sign in.');
+      // Don't leave a login behind with no profile; let them retry.
+      if (result?.user) await result.user.delete().catch(() => signOut(auth));
+      if (err instanceof InviteError) setError(err.message);
+      else if (err.code === 'auth/email-already-in-use') setError('This email is already registered. Please sign in.');
       else if (err.code === 'auth/invalid-email') setError('Invalid email address.');
       else setError('Failed to create account. Please try again.');
       setLoading(false);
@@ -118,11 +142,11 @@ export default function Signup() {
 const handleGoogle = async () => {
   setError(''); setOauthLoading('google');
   try {
-    const r = await signInWithPopup(auth, googleProvider);
-    await handleOAuthNewUser(r.user);
+    await oauthSignup(googleProvider, invite?.id);
   } catch (err) {
     const ignored = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request'];
-    if (!ignored.includes(err.code)) {
+    if (err instanceof InviteError) setError(err.message);
+    else if (!ignored.includes(err.code)) {
       if (err.code === 'auth/popup-blocked')
         setError('Popup was blocked by your browser. Please allow popups for this site.');
       else
@@ -134,11 +158,11 @@ const handleGoogle = async () => {
 const handleGithub = async () => {
   setError(''); setOauthLoading('github');
   try {
-    const r = await signInWithPopup(auth, githubProvider);
-    await handleOAuthNewUser(r.user);
+    await oauthSignup(githubProvider, invite?.id);
   } catch (err) {
     const ignored = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request'];
-    if (!ignored.includes(err.code)) {
+    if (err instanceof InviteError) setError(err.message);
+    else if (!ignored.includes(err.code)) {
       if (err.code === 'auth/popup-blocked')
         setError('Popup was blocked by your browser. Please allow popups for this site.');
       else
@@ -327,9 +351,22 @@ const handleGithub = async () => {
           <div style={{ width: '100%', maxWidth: '380px', paddingTop: '8px' }}>
 
             <div style={{ marginBottom: '20px' }}>
-              <h2 style={{ fontFamily: "'Syne',sans-serif", fontSize: isMobile ? '24px' : '28px', fontWeight: 700, color: '#0f172a', letterSpacing: '-0.02em', marginBottom: '5px' }}>Create your account</h2>
-              <p style={{ fontSize: '14px', color: '#64748b' }}>Free forever — no credit card required</p>
+              <h2 style={{ fontFamily: "'Syne',sans-serif", fontSize: isMobile ? '24px' : '28px', fontWeight: 700, color: '#0f172a', letterSpacing: '-0.02em', marginBottom: '5px' }}>{invite ? 'Join your team' : 'Create your account'}</h2>
+              <p style={{ fontSize: '14px', color: '#64748b' }}>
+                {invite
+                  ? <>You've been invited to <strong>{invite.orgName || 'an organisation'}</strong> as <strong>{roleLabel(invite.role)}</strong>.</>
+                  : 'Free forever — no credit card required'}
+              </p>
             </div>
+
+            {inviteState === 'loading' && (
+              <p style={{ fontSize: '14px', color: '#64748b', marginBottom: '16px' }}>Checking your invite…</p>
+            )}
+            {inviteState === 'invalid' && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', marginBottom: '16px' }}>
+                This invite link is invalid or has already been used. Ask your admin for a new one, or sign up below to start your own organisation.
+              </div>
+            )}
 
             {error && (
               <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#dc2626', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', marginBottom: '16px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
@@ -344,9 +381,9 @@ const handleGithub = async () => {
             </div>
 
             {/* Info note */}
-            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '10px 14px', marginBottom: '16px', fontSize: '12px', color: '#166534', lineHeight: 1.55 }}>
+            {!invite && <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '10px 14px', marginBottom: '16px', fontSize: '12px', color: '#166534', lineHeight: 1.55 }}>
               💡 <strong>Quick signup:</strong> Google/GitHub creates your account and a default organisation instantly. Rename it anytime in Settings.
-            </div>
+            </div>}
 
             {/* Divider */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
@@ -356,9 +393,9 @@ const handleGithub = async () => {
             </div>
 
             <form onSubmit={handleSignup}>
-              <FloatInput id="orgName" label="Business name" type="text" value={orgName} onChange={e => setOrgName(e.target.value)} placeholder="e.g. Sharma Traders" />
+              {!invite && <FloatInput id="orgName" label="Business name" type="text" value={orgName} onChange={e => setOrgName(e.target.value)} placeholder="e.g. Sharma Traders" />}
               <FloatInput id="uname" label="Your name" type="text" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Rahul Sharma" />
-              <FloatInput id="email" label="Email address" type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="rahul@example.com" />
+              <FloatInput id="email" label="Email address" type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="rahul@example.com" readOnly={!!invite} />
               <FloatInput id="password" label="Password" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Min 6 characters" />
               <FloatInput id="confirm" label="Confirm password" type="password" value={confirm} onChange={e => setConfirm(e.target.value)} placeholder="Repeat password" />
 

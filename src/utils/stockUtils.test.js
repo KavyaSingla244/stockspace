@@ -3,9 +3,9 @@ import {
   updateProductDetails,
   updateMinStock,
   deleteProduct,
-  logProductCreated,
-  deleteActivityLog,
-  deleteActivityLogs,
+  createProducts,
+  syncProductNameInLogs,
+  PRODUCTS_PER_BATCH,
 } from './stockUtils';
 
 import {
@@ -72,7 +72,10 @@ beforeEach(() => {
   // Explicit reset (not relying on react-scripts' resetMocks default) so
   // this file behaves the same whether or not it's run via CRA.
   jest.resetAllMocks();
-  doc.mockImplementation((_db, col, id) => ({ id, __col: col }));
+  // doc(db, col, id) → that id; doc(collectionRef) → a fresh auto id, like Firestore.
+  let autoId = 0;
+  doc.mockImplementation((first, col, id) =>
+    col === undefined ? { id: `auto-${++autoId}`, __col: first.__name } : { id, __col: col });
   collection.mockImplementation((_db, name) => ({ __name: name }));
   addDoc.mockResolvedValue({ id: 'log-1' });
   deleteDoc.mockResolvedValue(undefined);
@@ -103,7 +106,7 @@ describe('updateStock', () => {
   test('allows a negative quantity for adjustment type', async () => {
     const txn = mockTransactionWithStock(20);
     await updateStock(baseProduct, '-5', 'adjustment', baseUser, orgId);
-    expect(txn.update).toHaveBeenCalledWith(expect.anything(), { stock: 15 });
+    expect(txn.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ stock: 15 }));
   });
 
   test('rejects when the product document does not exist', async () => {
@@ -122,7 +125,7 @@ describe('updateStock', () => {
     const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '20', 'restock', baseUser, orgId);
 
-    expect(txn.update).toHaveBeenCalledWith(expect.anything(), { stock: 70 });
+    expect(txn.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ stock: 70 }));
     expect(txn.set).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -142,6 +145,14 @@ describe('updateStock', () => {
     expect(addDoc).not.toHaveBeenCalled();
   });
 
+  test('points the product at its new log entry (lastLogId), as firestore.rules requires', async () => {
+    const txn = mockTransactionWithStock(50);
+    await updateStock(baseProduct, '5', 'sale', baseUser, orgId);
+    const [logRef] = txn.set.mock.calls[0];
+    expect(logRef.__col).toBe('activityLog');
+    expect(txn.update).toHaveBeenCalledWith(expect.anything(), { stock: 45, lastLogId: logRef.id });
+  });
+
   test('writes no log entry when the stock check fails', async () => {
     const txn = mockTransactionWithStock(3);
     await expect(updateStock(baseProduct, '10', 'sale', baseUser, orgId)).rejects.toThrow();
@@ -153,7 +164,7 @@ describe('updateStock', () => {
   test('decreases stock on sale', async () => {
     const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '20', 'sale', baseUser, orgId);
-    expect(txn.update).toHaveBeenCalledWith(expect.anything(), { stock: 30 });
+    expect(txn.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ stock: 30 }));
   });
 
   test('falls back to email when displayName is missing', async () => {
@@ -226,64 +237,69 @@ describe('deleteProduct', () => {
   });
 });
 
-describe('logProductCreated', () => {
-  test('logs a created entry seeded from zero stock', async () => {
-    const product = { id: 'prod-2', name: 'Gadget', group: 'Electronics', stock: 30 };
-    await logProductCreated(product, baseUser, orgId);
+describe('createProducts', () => {
+  function mockBatches() {
+    const batches = [];
+    writeBatch.mockImplementation(() => {
+      const b = { set: jest.fn(), commit: jest.fn().mockResolvedValue(undefined) };
+      batches.push(b);
+      return b;
+    });
+    return batches;
+  }
 
-    expect(addDoc).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        transactionType: 'created',
-        delta: 30,
-        oldStock: 0,
-        newStock: 30,
-      })
-    );
+  test('writes each product together with its "created" log entry', async () => {
+    const batches = mockBatches();
+    const ids = await createProducts([{ name: 'Gadget', group: 'Electronics', stock: 30, moq: 5 }], baseUser, orgId);
+
+    expect(batches).toHaveLength(1);
+    const [[productRef, product], [logRef, log]] = batches[0].set.mock.calls;
+    expect(productRef.__col).toBe('products');
+    expect(product).toMatchObject({ name: 'Gadget', orgId, stock: 30, lastLogId: logRef.id });
+    expect(logRef.__col).toBe('activityLog');
+    expect(log).toMatchObject({
+      orgId, productId: productRef.id, userId: 'user-1', transactionType: 'created',
+      delta: 30, oldStock: 0, newStock: 30,
+    });
+    expect(ids).toEqual([productRef.id]);
+    expect(addDoc).not.toHaveBeenCalled();
+  });
+
+  test(`keeps every product and its log in the same batch (${PRODUCTS_PER_BATCH} per batch)`, async () => {
+    const batches = mockBatches();
+    const products = Array.from({ length: 600 }, (_, i) => ({ name: `P${i}`, group: 'G', stock: 1, moq: 1 }));
+    await createProducts(products, baseUser, orgId);
+
+    expect(batches.map(b => b.set.mock.calls.length)).toEqual([498, 498, 204]);
+    batches.forEach(b => expect(b.commit).toHaveBeenCalledTimes(1));
+  });
+
+  test('rejects fractional or negative stock before writing anything', async () => {
+    const batches = mockBatches();
+    await expect(createProducts([{ name: 'Rice', stock: 2.5 }], baseUser, orgId)).rejects.toThrow('whole number');
+    await expect(createProducts([{ name: 'Rice', stock: -1 }], baseUser, orgId)).rejects.toThrow('whole number');
+    expect(batches).toHaveLength(0);
   });
 });
 
-describe('deleteActivityLog', () => {
-  test('deletes the given log document', async () => {
-    await deleteActivityLog('log-1');
-    expect(deleteDoc).toHaveBeenCalled();
-  });
-});
-
-describe('deleteActivityLogs', () => {
-  test('returns 0 and skips batching when there is nothing to delete', async () => {
+describe('syncProductNameInLogs', () => {
+  test('does nothing when the product has no log entries', async () => {
     getDocs.mockResolvedValue({ empty: true, docs: [] });
-    const count = await deleteActivityLogs(orgId, new Date());
-    expect(count).toBe(0);
+    await syncProductNameInLogs('prod-1', 'New', orgId);
     expect(writeBatch).not.toHaveBeenCalled();
   });
 
-  test('deletes matched logs in a single batch when under the chunk size', async () => {
-    const docs = Array.from({ length: 3 }, (_, i) => ({ ref: `ref-${i}` }));
-    getDocs.mockResolvedValue({ empty: false, docs });
-    const commit = jest.fn().mockResolvedValue(undefined);
-    const batchDelete = jest.fn();
-    writeBatch.mockReturnValue({ delete: batchDelete, commit });
-
-    const count = await deleteActivityLogs(orgId, new Date());
-
-    expect(count).toBe(3);
-    expect(writeBatch).toHaveBeenCalledTimes(1);
-    expect(batchDelete).toHaveBeenCalledTimes(3);
-    expect(commit).toHaveBeenCalledTimes(1);
-  });
-
-  test('splits deletions into 499-sized batches for large result sets', async () => {
+  test('updates only productName, in batches of 499', async () => {
     const docs = Array.from({ length: 600 }, (_, i) => ({ ref: `ref-${i}` }));
     getDocs.mockResolvedValue({ empty: false, docs });
+    const update = jest.fn();
     const commit = jest.fn().mockResolvedValue(undefined);
-    const batchDelete = jest.fn();
-    writeBatch.mockReturnValue({ delete: batchDelete, commit });
+    writeBatch.mockReturnValue({ update, commit });
 
-    const count = await deleteActivityLogs(orgId, new Date());
+    await syncProductNameInLogs('prod-1', 'New Name', orgId);
 
-    expect(count).toBe(600);
-    expect(writeBatch).toHaveBeenCalledTimes(2); // 499 + 101
     expect(commit).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenCalledTimes(600);
+    update.mock.calls.forEach(([, data]) => expect(data).toEqual({ productName: 'New Name' }));
   });
 });
