@@ -64,7 +64,7 @@ StockSpace sits in the gap: a real multi-tenant SaaS with database-enforced role
 | Frontend | React.js, CSS-in-JS, PWA |
 | Database | Firebase Firestore (real-time, NoSQL) |
 | Auth | Firebase Auth — email/password, Google & GitHub OAuth |
-| AI / LLM Orchestration | Gemini 2.5 Flash via **Firebase AI Logic** (no API key in the client) + **App Check** — multi-agent pipeline, JSON-mode output, response validation |
+| AI / LLM Orchestration | Gemini 3.5 Flash-Lite via **Firebase AI Logic** (no API key in the client) + **App Check** — multi-agent pipeline, JSON-mode output, response validation |
 | File Processing | SheetJS — client-side Excel import/export |
 | Charts | Recharts |
 | Testing | Jest (fully mocked Firestore — no live DB calls) |
@@ -207,6 +207,7 @@ REACT_APP_FIREBASE_STORAGE_BUCKET=...
 REACT_APP_FIREBASE_MESSAGING_SENDER_ID=...
 REACT_APP_FIREBASE_APP_ID=...
 REACT_APP_RECAPTCHA_SITE_KEY=...   # App Check (Fraud Defense / reCAPTCHA Enterprise site key, public by design)
+# REACT_APP_GEMINI_MODEL=...       # optional; defaults to gemini-3.5-flash-lite
 ```
 
 There's no Gemini key here: the Gemini key is held by Firebase AI Logic in your Firebase project. Turn it on once in the Firebase console under **AI Logic → Get started**, and pick the **Gemini Developer API**. If a `REACT_APP_GEMINI_API_KEY` is set, `npm run build` refuses to run.

@@ -1,12 +1,22 @@
 import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
-import { generateJsonText, parseJsonObject, GEMINI_MODEL } from './gemini';
+import { generateJsonText, parseJsonObject, GEMINI_MODEL, thinkingConfigFor } from './gemini';
 
 jest.mock('../firebase');
 jest.mock('firebase/ai', () => ({
   getAI: jest.fn(),
   getGenerativeModel: jest.fn(),
   GoogleAIBackend: jest.fn(),
+  ThinkingLevel: { MINIMAL: 'MINIMAL', LOW: 'LOW', MEDIUM: 'MEDIUM', HIGH: 'HIGH' },
 }));
+
+test('defaults to a model open to new projects (gemini-2.5-flash is not)', () => {
+  expect(GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+});
+
+test('uses a thinking budget for Gemini 2.5 and a thinking level for newer models', () => {
+  expect(thinkingConfigFor('gemini-2.5-flash')).toEqual({ thinkingBudget: 0 });
+  expect(thinkingConfigFor('gemini-3.5-flash-lite')).toEqual({ thinkingLevel: 'LOW' });
+});
 
 describe('generateJsonText', () => {
   test('calls Gemini through Firebase AI Logic in JSON mode, with no API key', async () => {
@@ -20,10 +30,10 @@ describe('generateJsonText', () => {
     expect(getGenerativeModel).toHaveBeenCalledWith({ ai: true }, {
       model: GEMINI_MODEL,
       generationConfig: expect.objectContaining({
-        maxOutputTokens: 300,
+        maxOutputTokens: 2048,            // headroom for thinking tokens
         temperature: 0,
         responseMimeType: 'application/json',
-        thinkingConfig: { thinkingBudget: 0 },
+        thinkingConfig: { thinkingLevel: 'LOW' },
       }),
     });
     expect(generateContent).toHaveBeenCalledWith('hello');
