@@ -7,17 +7,17 @@ import {
 // These check that each flow issues the exact writes firestore.rules expects.
 // The rules themselves are tested against the emulator in rules-tests/.
 
-jest.mock('../firebase');
-jest.mock('firebase/firestore', () => ({
-  doc: jest.fn(), getDoc: jest.fn(), collection: jest.fn(),
-  writeBatch: jest.fn(), addDoc: jest.fn(), deleteDoc: jest.fn(),
+vi.mock('../firebase');
+vi.mock('firebase/firestore', () => ({
+  doc: vi.fn(), getDoc: vi.fn(), collection: vi.fn(),
+  writeBatch: vi.fn(), addDoc: vi.fn(), deleteDoc: vi.fn(),
 }));
 
 let batch;
 let docs; // path -> data, for getDoc
 
 beforeEach(() => {
-  jest.resetAllMocks();
+  vi.resetAllMocks();
   docs = {};
   collection.mockImplementation((_db, name) => ({ __name: name }));
   doc.mockImplementation((first, col, id) =>
@@ -30,7 +30,7 @@ beforeEach(() => {
     exists: () => ref.path in docs,
     data: () => docs[ref.path],
   }));
-  batch = { set: jest.fn(), delete: jest.fn(), commit: jest.fn().mockResolvedValue(undefined) };
+  batch = { set: vi.fn(), delete: vi.fn(), commit: vi.fn().mockResolvedValue(undefined) };
   writeBatch.mockReturnValue(batch);
 });
 

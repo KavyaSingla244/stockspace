@@ -61,14 +61,14 @@ StockSpace sits in the gap: a real multi-tenant SaaS with database-enforced role
 
 | Layer | Tech |
 |---|---|
-| Frontend | React.js, CSS-in-JS, PWA |
+| Frontend | React 19, Vite, TypeScript (strict, for all domain logic), route-level code splitting |
 | Database | Firebase Firestore (real-time, NoSQL) |
 | Auth | Firebase Auth — email/password, Google & GitHub OAuth |
 | AI / LLM Orchestration | Gemini 3.5 Flash-Lite via **Firebase AI Logic** (no API key in the client) + **App Check** — multi-agent pipeline, JSON-mode output, response validation |
-| File Processing | SheetJS — client-side Excel import/export |
+| File Processing | read-excel-file / write-excel-file — client-side Excel import/export |
 | Charts | Recharts |
-| Testing | Jest (fully mocked Firestore — no live DB calls) |
-| CI/CD | GitHub Actions — runs on every push to `main` |
+| Testing | Vitest + Testing Library (unit), Firestore emulator (rules), Playwright (end-to-end) |
+| CI/CD | GitHub Actions — lint (zero warnings), typecheck, unit, rules and end-to-end tests, and a production build on every PR |
 | Hosting | Firebase Hosting + CDN |
 
 ---
@@ -132,8 +132,8 @@ User query
 - OAuth error handling — benign popup events silently ignored; genuine failures surfaced clearly
 
 ### Reporting & Export
-- **Print-ready reports** — inventory snapshot, order statement, activity log, product history, analytics — all via a shared `printUtils.js`, zero PDF library, zero server roundtrip
-- **Excel export** — every table exports to `.xlsx` via SheetJS, respecting active filters
+- **Print-ready reports** — inventory snapshot, order statement, activity log, product history, analytics — all via a shared `printUtils.ts`, zero PDF library, zero server roundtrip
+- **Excel export** — every table exports to `.xlsx`, respecting active filters
 - **Bulk Excel import** — with preview, row validation, duplicate detection, and batched writes that commit each product together with its audit entry
 
 ### Analytics
@@ -144,7 +144,7 @@ User query
 - Two-page layout: **Inventory & Stock** and **Value & Sales** — intentionally separated so operational and financial metrics don't compete
 
 ### Other
-- PWA — installable on Android and iOS, service worker asset caching
+- Installable on Android and iOS (web app manifest)
 - Full mobile layouts — every page has a purpose-built card/sheet UI below 640px, not a squeezed desktop view
 - Per-product stock history — paginated drawer/bottom sheet with notes column and print
 - Low-stock badge on nav — live count visible from any page, not just Stock
@@ -186,6 +186,8 @@ These are known gaps, listed openly. They're the next pieces of work:
 - **No per-org AI quotas.** App Check stops scripts outside the app, and Firebase AI Logic has a per-user rate limit, but a signed-in user of a real org could still use up the shared Gemini quota. Plan: count calls per org in Firestore and check the count before calling.
 - **A removed member's login still exists.** Removing them deletes their profile, which revokes all data access through the rules, but deleting the Auth account itself needs the Admin SDK.
 - **Products aren't yet guaranteed to be logged when they're created or deleted.** The app always writes the log entry in the same batch, but the rules enforce that only for stock *changes*.
+- **The Stock page loads every product in the org.** One real-time listener keeps search, filters and the low-stock badge instant, and it's fine into the low thousands of products. Past that, the plan is server-side search (e.g. a search index) and paged queries with `limit()` and cursors, as the activity log already does.
+- **Pages are still the least-tested layer.** Domain logic is unit-tested (~90% of `src/utils`) and the main user journey runs end to end in CI, but most page components have no unit tests of their own.
 
 ---
 
@@ -213,11 +215,14 @@ REACT_APP_RECAPTCHA_SITE_KEY=...   # App Check (Fraud Defense / reCAPTCHA Enterp
 There's no Gemini key here: the Gemini key is held by Firebase AI Logic in your Firebase project. Turn it on once in the Firebase console under **AI Logic → Get started**, and pick the **Gemini Developer API**. If a `REACT_APP_GEMINI_API_KEY` is set, `npm run build` refuses to run.
 
 ```bash
-npm start                                          # dev server (your Firebase project)
-npm test                                           # unit tests, watch mode
-npm test -- --coverage --watchAll=false            # unit tests, single run + coverage
-npm run test:rules                                 # Security Rules tests on the emulator (needs Java 11+)
-npm run build && firebase deploy                   # production deploy (hosting + firestore.rules)
+npm start                 # Vite dev server on http://localhost:3000 (your Firebase project)
+npm run lint              # ESLint, zero warnings allowed
+npm run typecheck         # TypeScript
+npm test                  # unit tests (Vitest); npm run test:watch to watch
+npm run test:coverage     # unit tests + coverage
+npm run test:rules        # Security Rules tests on the emulator (needs Java 25+)
+npm run test:e2e          # end-to-end: real app + Auth/Firestore emulators (needs Java 25+)
+npm run build && npx firebase deploy   # production deploy (hosting + firestore.rules)
 ```
 
 **Run the whole app locally with no Firebase project.** These start local Auth and Firestore emulators with `firestore.rules` applied, then point the app at them:
@@ -233,20 +238,26 @@ npm run start:emulators    # terminal 2
 
 ## Testing
 
+Three layers, all run by CI on every pull request:
+
+**1. Unit tests (Vitest, 134 tests).** Firestore and Gemini are mocked, so they run in seconds with no network.
+
 ```
-Module                    | Lines | Branches | What it protects
---------------------------|-------|----------|------------------
-utils/stockUtils.js       | 95%   | 90.5%    | Transaction math, negative-stock guard, log written inside the transaction, lastLogId
-utils/accountUtils.js     | 100%  | 80.6%    | Signup/invite/deletion issue exactly the batches the rules expect
-utils/analyticsUtils.js   | 100%  | 93.6%    | Velocity, revenue, margin, dead-stock calculations
-utils/aiPipeline.js       | 93.3% | 82.1%    | Critic revision loop, validator warnings, retries, fallbacks, caching
-utils/gemini.js           | 100%  | 81.3%    | AI Logic call config (JSON mode, no key), defensive JSON parsing
-utils/forecastUtils.js    | 62.2% | 60%      | Model-output validation, no caching of failed/malformed responses
-utils/printUtils.js       | 100%  | 90%      | HTML escaping of all user-supplied report content
-components/AddProductModal | 94.8% | 90.4%    | Duplicate detection, validation, Excel import parsing
+Module                       | Lines | Branches | What it protects
+-----------------------------|-------|----------|------------------
+utils/stockUtils.ts          | 93%   | 84%      | Transaction math, negative-stock guard, log written inside the transaction, lastLogId
+utils/accountUtils.ts        | 100%  | 83%      | Signup/invite/deletion issue exactly the batches the rules expect
+utils/analyticsUtils.ts      | 100%  | 94%      | Velocity, revenue, margin, dead-stock calculations
+utils/aiPipeline.ts          | 93%   | 85%      | Critic revision loop, validator warnings, retries, fallbacks, caching
+utils/gemini.ts              | 100%  | 95%      | AI Logic call config (JSON mode, per-model thinking settings), defensive JSON parsing
+utils/excel.ts               | 75%   | 86%      | Spreadsheet parsing, including prototype-pollution-safe row objects
+utils/logFilters.ts          | 95%   | 93%      | Activity-log date ranges and sorting
+utils/forecastUtils.ts       | 65%   | 63%      | Model-output validation, no caching of failed/malformed responses
+utils/printUtils.ts          | 100%  | 92%      | HTML escaping of all user-supplied report content
+components/AddProductModal   | 95%   | 90%      | Duplicate detection, validation, Excel import
 ```
 
-**Security Rules: 39 tests against the Firestore emulator** (`rules-tests/`). They use the same batches and transactions as the app, and cover:
+**2. Security Rules tests (39 tests, Firestore emulator).** (`rules-tests/`). They use the same batches and transactions as the app, and cover:
 - tenant isolation (reads, queries and writes across orgs)
 - every role boundary
 - signup: you can't make yourself admin of an existing org
@@ -256,7 +267,9 @@ components/AddProductModal | 94.8% | 90.4%    | Duplicate detection, validation,
 
 To make sure the tests catch real problems, they were checked against deliberately weakened rules. With everything open, all 30 "must be denied" tests fail.
 
-CI runs both suites on every push and PR to `main` via GitHub Actions: unit tests, and rules tests on the emulator. No Firebase project or credentials needed.
+**3. End-to-end test (Playwright, `e2e/`).** It builds the production bundle, serves it against the Auth and Firestore emulators with the real rules, and walks the main journey in Chromium: an admin signs up and founds an org, adds a product, records a sale, sees it in the audit log with old and new stock, and invites a manager, who joins the same org through the link. Then it checks the link can't be used twice, and that the browser console logged no errors.
+
+None of the three needs a Firebase project or credentials.
 
 ---
 
@@ -264,40 +277,36 @@ CI runs both suites on every push and PR to `main` via GitHub Actions: unit test
 
 ```
 firestore.rules                 # Security Rules — the app's backend
-rules-tests/
-└── firestore.rules.test.mjs    # 39 emulator tests for the rules
+rules-tests/                    # 39 emulator tests for the rules
+e2e/                            # Playwright end-to-end test
+scripts/check-env.cjs           # build guard: no secrets in the public bundle
 src/
-├── __mocks__/                  # Firestore mock for Jest
+├── App.jsx                     # routes, one lazily loaded chunk per page, error boundary
+├── firebase.ts                 # Firebase + App Check setup, emulator switch
+├── types.ts                    # Firestore document types (mirrors firestore.rules)
+├── pages/                      # one file per route: state, data loading, layout
 ├── components/
-│   ├── AddProductModal.js      # manual + bulk import, duplicate detection
-│   ├── AddProductModal.test.js
-│   ├── Layout.js               # shell, nav, live low-stock badge
-│   └── ProductHistory.js       # paginated per-product drawer
-├── context/
-│   └── AuthContext.js
-├── pages/
-│   ├── Dashboard.js            # stats, AI forecast, sales chart, inventory value
-│   ├── StockPage.js            # stock table, 5 transaction types, notes
-│   ├── OrderStatement.js       # restock list with AI quantities
-│   ├── ActivityLog.js          # paginated log, NL search, multi-filter
-│   ├── Analytics.js            # velocity, revenue, margin, dead stock
-│   ├── UserManagement.js       # roles, invite links, pending invites
-│   ├── Settings.js
-│   ├── LandingPage.js
-│   ├── Login.js / Signup.js
-│   └── PrivacyPolicy.js / TermsOfService.js
-└── utils/
-    ├── stockUtils.js           # inventory writes, TRANSACTION_TYPES
-    ├── accountUtils.js         # signup, invites, membership, account deletion
-    ├── stockUtils.test.js
-    ├── analyticsUtils.js       # sales/revenue/margin calculations
-    ├── analyticsUtils.test.js
-    ├── aiPipeline.js           # multi-agent orchestration: Gatekeeper → Coordinator → Specialist → Critic → Validator
-    ├── gemini.js               # Firebase AI Logic wrapper (JSON mode) + JSON parsing
-    ├── forecastUtils.js        # demand forecast prompt, 24h Firestore cache
-    └── printUtils.js           # shared browser print utility
+│   ├── activity/               # natural-language search bar and agent progress
+│   ├── analytics/              # inventory and value/sales tabs
+│   ├── dashboard/              # forecast panel, inventory value, stat cards
+│   ├── landing/                # marketing sections and product mockups
+│   ├── stock/                  # edit modal, notes, mobile product card
+│   ├── AddProductModal.jsx     # manual + bulk import, duplicate detection
+│   ├── ErrorBoundary.jsx
+│   ├── Layout.jsx              # shell, nav, live low-stock badge
+│   └── ProductHistory.jsx      # paginated per-product drawer
+└── utils/                      # domain logic, in strict TypeScript, unit-tested
+    ├── stockUtils.ts           # inventory writes, TRANSACTION_TYPES
+    ├── accountUtils.ts         # signup, invites, membership, account deletion
+    ├── analyticsUtils.ts       # sales/revenue/margin calculations
+    ├── aiPipeline.ts           # multi-agent orchestration: Gatekeeper → Coordinator → Specialist → Critic → Validator
+    ├── gemini.ts               # Firebase AI Logic wrapper (JSON mode) + JSON parsing
+    ├── forecastUtils.ts        # demand forecast prompt, 24h Firestore cache
+    ├── excel.ts                # spreadsheet import/export
+    ├── logFilters.ts           # activity-log date ranges and sorting
+    └── printUtils.ts           # shared browser print utility
 ```
 
 ---
 
-*Built with React, Firebase, and a multi-agent Gemini pipeline. Tested with Jest. Designed for real businesses.*
+*Built with React, TypeScript, Firebase, and a multi-agent Gemini pipeline. Designed for real businesses.*

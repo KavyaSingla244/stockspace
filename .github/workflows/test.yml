@@ -1,8 +1,8 @@
-name: Tests
+name: CI
 
-# Run this workflow whenever code is pushed to main, or a pull request
-# targets main. This is the entire trigger — no Firebase, no deployment,
-# completely separate from how the app gets hosted.
+# Runs on every push to main and every pull request into it. No Firebase
+# project or credentials are needed: rules and end-to-end tests run against
+# local emulators (demo-* project ids never touch production).
 on:
   push:
     branches: [main]
@@ -10,59 +10,64 @@ on:
     branches: [main]
 
 jobs:
-  test:
-    name: Run Jest test suite
+  check:
+    name: Lint, typecheck, unit tests, build
     runs-on: ubuntu-latest
-
     steps:
-      # 1. Get the code onto GitHub's temporary machine
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # 2. Install Node.js — match this to whatever version you run locally.
-      #    Run `node -v` on your machine and update this if it differs.
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: 'npm'
+      - run: npm ci
+      - name: Lint (zero warnings allowed)
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests with coverage
+        run: npm run test:coverage
+      - name: Production build
+        run: npm run build
 
-      # 3. Install dependencies exactly as defined in package-lock.json
-      - name: Install dependencies
-        run: npm ci
-
-      # 4. Run the full test suite once (not in watch mode) with coverage.
-      #    CI=true also makes react-scripts treat warnings as non-interactive.
-      - name: Run tests
-        run: npm test -- --coverage --watchAll=false
-        env:
-          CI: true
   rules:
     name: Firestore Security Rules (emulator)
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: 'npm'
-
       # The Firestore emulator is a Java program.
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
+      - run: npm ci
+      - run: npm run test:rules
 
-      - name: Install dependencies
-        run: npm ci
-
-      # Starts the Firestore emulator with firestore.rules, runs every test in
-      # rules-tests/ against it, then shuts it down. No Firebase project or
-      # credentials needed (demo-* project ids never touch production).
-      - name: Run rules tests
-        run: npm run test:rules
+  e2e:
+    name: End-to-end (Playwright + emulators)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run end-to-end tests
+        run: npm run test:e2e
+      - name: Upload trace on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: test-results/
+          retention-days: 7

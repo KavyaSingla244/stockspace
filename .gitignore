@@ -29,3 +29,7 @@ yarn-error.log*
 firebase-debug.log*
 firestore-debug.log*
 ui-debug.log*
+build-e2e/
+playwright-report/
+test-results/
+coverage/

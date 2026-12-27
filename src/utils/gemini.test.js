@@ -1,11 +1,11 @@
 import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
 import { generateJsonText, parseJsonObject, GEMINI_MODEL, thinkingConfigFor } from './gemini';
 
-jest.mock('../firebase');
-jest.mock('firebase/ai', () => ({
-  getAI: jest.fn(),
-  getGenerativeModel: jest.fn(),
-  GoogleAIBackend: jest.fn(),
+vi.mock('../firebase');
+vi.mock('firebase/ai', () => ({
+  getAI: vi.fn(),
+  getGenerativeModel: vi.fn(),
+  GoogleAIBackend: vi.fn(),
   ThinkingLevel: { MINIMAL: 'MINIMAL', LOW: 'LOW', MEDIUM: 'MEDIUM', HIGH: 'HIGH' },
 }));
 
@@ -20,7 +20,7 @@ test('uses a thinking budget for Gemini 2.5 and a thinking level for newer model
 
 describe('generateJsonText', () => {
   test('calls Gemini through Firebase AI Logic in JSON mode, with no API key', async () => {
-    const generateContent = jest.fn().mockResolvedValue({ response: { text: () => '{"ok":true}' } });
+    const generateContent = vi.fn().mockResolvedValue({ response: { text: () => '{"ok":true}' } });
     getAI.mockReturnValue({ ai: true });
     getGenerativeModel.mockReturnValue({ generateContent });
 

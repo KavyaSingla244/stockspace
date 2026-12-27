@@ -14,7 +14,7 @@ import {
   computeCapitalTiedUp,
 } from './analyticsUtils';
 
-// No jest.mock() anywhere in this file — these are pure functions,
+// No vi.mock() anywhere in this file — these are pure functions,
 // so real data in, real assertions out.
 
 describe('buildSalesLossMap', () => {

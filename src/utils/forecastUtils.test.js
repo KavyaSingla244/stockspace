@@ -2,15 +2,15 @@ import { getDoc, setDoc } from 'firebase/firestore';
 import { validateForecast, getForecastForProduct } from './forecastUtils';
 import { generateJsonText } from './gemini';
 
-jest.mock('../firebase');
-jest.mock('./gemini', () => ({
-  ...jest.requireActual('./gemini'),
-  generateJsonText: jest.fn(),
+vi.mock('../firebase');
+vi.mock('./gemini', async () => ({
+  ...await vi.importActual('./gemini'),
+  generateJsonText: vi.fn(),
 }));
-jest.mock('firebase/firestore', () => ({
-  collection: jest.fn(), query: jest.fn(), where: jest.fn(), orderBy: jest.fn(),
-  getDocs: jest.fn(), doc: jest.fn(), getDoc: jest.fn(), setDoc: jest.fn(),
-  Timestamp: { now: jest.fn(), fromDate: jest.fn() },
+vi.mock('firebase/firestore', () => ({
+  collection: vi.fn(), query: vi.fn(), where: vi.fn(), orderBy: vi.fn(),
+  getDocs: vi.fn(), doc: vi.fn(), getDoc: vi.fn(), setDoc: vi.fn(),
+  Timestamp: { now: vi.fn(), fromDate: vi.fn() },
 }));
 
 const good = {
@@ -25,10 +25,10 @@ function geminiReturns(text) {
 }
 
 beforeEach(() => {
-  jest.resetAllMocks();
+  vi.resetAllMocks();
   getDoc.mockResolvedValue({ exists: () => false });
   setDoc.mockResolvedValue(undefined);
-  jest.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
 describe('validateForecast', () => {
