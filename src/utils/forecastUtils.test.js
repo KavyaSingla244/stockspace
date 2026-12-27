@@ -1,7 +1,12 @@
 import { getDoc, setDoc } from 'firebase/firestore';
 import { validateForecast, getForecastForProduct } from './forecastUtils';
+import { generateJsonText } from './gemini';
 
 jest.mock('../firebase');
+jest.mock('./gemini', () => ({
+  ...jest.requireActual('./gemini'),
+  generateJsonText: jest.fn(),
+}));
 jest.mock('firebase/firestore', () => ({
   collection: jest.fn(), query: jest.fn(), where: jest.fn(), orderBy: jest.fn(),
   getDocs: jest.fn(), doc: jest.fn(), getDoc: jest.fn(), setDoc: jest.fn(),
@@ -15,12 +20,8 @@ const good = {
 const product = { id: 'p1', name: 'Pen', group: 'Stationery', stock: 20, minStock: 5 };
 const history = { p1: [1, 2, 3].map(i => ({ date: `2026-01-0${i}`, qty: 2, type: 'sale' })) };
 
-function geminiReturns(text, ok = true, status = 200) {
-  global.fetch = jest.fn().mockResolvedValue({
-    ok, status,
-    text: async () => 'error body',
-    json: async () => ({ candidates: [{ content: { parts: [{ text }] } }] }),
-  });
+function geminiReturns(text) {
+  generateJsonText.mockResolvedValue(text);
 }
 
 beforeEach(() => {
@@ -57,8 +58,8 @@ describe('getForecastForProduct', () => {
     expect(setDoc).toHaveBeenCalledTimes(1);
   });
 
-  test('HTTP errors fall back without caching', async () => {
-    geminiReturns('', false, 429);
+  test('AI Logic errors (e.g. quota, App Check) fall back without caching', async () => {
+    generateJsonText.mockRejectedValue(new Error('AI/fetch-error: 429'));
     const r = await getForecastForProduct(product, history, 'org1');
     expect(r.daysUntilStockout).toBeNull();
     expect(setDoc).not.toHaveBeenCalled();
@@ -72,9 +73,8 @@ describe('getForecastForProduct', () => {
   });
 
   test('skips the model entirely with fewer than 3 data points', async () => {
-    global.fetch = jest.fn();
     const r = await getForecastForProduct(product, { p1: [] }, 'org1');
     expect(r.confidence).toBe('low');
-    expect(global.fetch).not.toHaveBeenCalled();
+    expect(generateJsonText).not.toHaveBeenCalled();
   });
 });

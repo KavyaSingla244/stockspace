@@ -1,4 +1,5 @@
 import { initializeApp } from "firebase/app";
+import { initializeAppCheck, ReCaptchaV3Provider } from "firebase/app-check";
 import { getFirestore, connectFirestoreEmulator } from "firebase/firestore";
 import { getAuth, connectAuthEmulator } from "firebase/auth";
 import { GoogleAuthProvider, GithubAuthProvider } from 'firebase/auth';
@@ -19,7 +20,7 @@ const firebaseConfig = {
 // emulators (with firestore.rules applied), so nothing touches production.
 const useEmulators = process.env.REACT_APP_USE_EMULATORS === 'true';
 
-const app = initializeApp(useEmulators
+export const app = initializeApp(useEmulators
   ? { ...firebaseConfig, apiKey: 'demo-key', projectId: 'demo-stockspace', authDomain: 'localhost' }
   : firebaseConfig);
 export const db   = getFirestore(app);
@@ -28,4 +29,22 @@ export const auth = getAuth(app);
 if (useEmulators) {
   connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
   connectFirestoreEmulator(db, '127.0.0.1', 8080);
+}
+
+// App Check proves requests come from this app, not a script reusing its
+// config. Once it's enforced for Firebase AI Logic in the console, Gemini
+// requests without a valid token are rejected.
+//  - Production: REACT_APP_RECAPTCHA_SITE_KEY = the reCAPTCHA v3 site key.
+//  - Local dev:  REACT_APP_APPCHECK_DEBUG=true prints a debug token in the
+//    browser console; register it under App Check → Manage debug tokens.
+const recaptchaSiteKey = process.env.REACT_APP_RECAPTCHA_SITE_KEY;
+if (!useEmulators && recaptchaSiteKey) {
+  if (process.env.REACT_APP_APPCHECK_DEBUG === 'true') {
+    // eslint-disable-next-line no-restricted-globals
+    self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+  }
+  initializeAppCheck(app, {
+    provider: new ReCaptchaV3Provider(recaptchaSiteKey),
+    isTokenAutoRefreshEnabled: true,
+  });
 }

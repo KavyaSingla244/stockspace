@@ -64,7 +64,7 @@ StockSpace sits in the gap: a real multi-tenant SaaS with database-enforced role
 | Frontend | React.js, CSS-in-JS, PWA |
 | Database | Firebase Firestore (real-time, NoSQL) |
 | Auth | Firebase Auth — email/password, Google & GitHub OAuth |
-| AI / LLM Orchestration | Google Gemini 1.5 Flash — multi-agent pipeline, structured JSON output, prompt engineering, response validation |
+| AI / LLM Orchestration | Gemini 2.5 Flash via **Firebase AI Logic** (no API key in the client) + **App Check** — multi-agent pipeline, JSON-mode output, response validation |
 | File Processing | SheetJS — client-side Excel import/export |
 | Charts | Recharts |
 | Testing | Jest (fully mocked Firestore — no live DB calls) |
@@ -75,7 +75,7 @@ StockSpace sits in the gap: a real multi-tenant SaaS with database-enforced role
 
 ## Features
 
-### AI Features (Gemini API) — Multi-Agent Architecture
+### AI Features (Gemini via Firebase AI Logic) — Multi-Agent Architecture
 
 StockSpace's AI search isn't a single prompt-and-pray API call — it's a **tiered, multi-agent pipeline** with self-correction and validation built in, designed the way a production LLM feature actually needs to work: fast by default, thorough when it matters, and never silently wrong.
 
@@ -173,6 +173,8 @@ User query
 
 **Mocked Firestore in tests** — unit tests verify business logic, not Firebase's SDK. The suite runs in milliseconds with no network access, no Firebase project, and no credentials — including in CI.
 
+**No API key in the browser** — Gemini calls go through Firebase AI Logic (`firebase/ai`). Firebase's proxy adds the key it holds server-side, and App Check (reCAPTCHA v3) rejects requests that don't come from this app. A `prebuild` check refuses to build while a `REACT_APP_GEMINI_API_KEY` is set, because Create React App embeds *every* `REACT_APP_*` variable in the bundle wherever a library reads `process.env` as an object, and the Firebase SDK does. Removing the code isn't enough; the variable has to go too.
+
 **Gemini 24h cache** — forecasts are written to `forecasts/{orgId}_{productId}` in Firestore after each Gemini call. Subsequent reads (Dashboard, Order Statement) hit the cache — Gemini is called at most once per product per day regardless of how many users are active.
 
 ---
@@ -181,7 +183,7 @@ User query
 
 These are known gaps, listed openly. They're the next pieces of work:
 
-- **The Gemini key is in the client bundle.** `REACT_APP_*` variables are compiled into the JavaScript, so the key can be pulled out in the browser. Plan: switch to Firebase AI Logic (Gemini Developer API, free tier) behind App Check, so no key ships to the client. Until then, restrict the key to this site's domain and the Generative Language API in Google Cloud Console.
+- **No per-org AI quotas.** App Check stops scripts outside the app, and Firebase AI Logic has a per-user rate limit, but a signed-in user of a real org could still use up the shared Gemini quota. Plan: count calls per org in Firestore and check the count before calling.
 - **A removed member's login still exists.** Removing them deletes their profile, which revokes all data access through the rules, but deleting the Auth account itself needs the Admin SDK.
 - **Products aren't yet guaranteed to be logged when they're created or deleted.** The app always writes the log entry in the same batch, but the rules enforce that only for stock *changes*.
 
@@ -204,8 +206,10 @@ REACT_APP_FIREBASE_PROJECT_ID=...
 REACT_APP_FIREBASE_STORAGE_BUCKET=...
 REACT_APP_FIREBASE_MESSAGING_SENDER_ID=...
 REACT_APP_FIREBASE_APP_ID=...
-REACT_APP_GEMINI_API_KEY=...
+REACT_APP_RECAPTCHA_SITE_KEY=...   # App Check (reCAPTCHA v3 site key, public by design)
 ```
+
+There's no Gemini key here: the Gemini key is held by Firebase AI Logic in your Firebase project. Turn it on once in the Firebase console under **AI Logic → Get started**, and pick the **Gemini Developer API**. If a `REACT_APP_GEMINI_API_KEY` is set, `npm run build` refuses to run.
 
 ```bash
 npm start                                          # dev server (your Firebase project)
@@ -234,7 +238,9 @@ Module                    | Lines | Branches | What it protects
 utils/stockUtils.js       | 95%   | 90.5%    | Transaction math, negative-stock guard, log written inside the transaction, lastLogId
 utils/accountUtils.js     | 100%  | 80.6%    | Signup/invite/deletion issue exactly the batches the rules expect
 utils/analyticsUtils.js   | 100%  | 93.6%    | Velocity, revenue, margin, dead-stock calculations
-utils/forecastUtils.js    | 68.5% | 60.9%    | Model-output validation, no caching of failed/malformed responses
+utils/aiPipeline.js       | 93.3% | 82.1%    | Critic revision loop, validator warnings, retries, fallbacks, caching
+utils/gemini.js           | 100%  | 81.3%    | AI Logic call config (JSON mode, no key), defensive JSON parsing
+utils/forecastUtils.js    | 62.2% | 60%      | Model-output validation, no caching of failed/malformed responses
 utils/printUtils.js       | 100%  | 90%      | HTML escaping of all user-supplied report content
 components/AddProductModal | 94.8% | 90.4%    | Duplicate detection, validation, Excel import parsing
 ```
@@ -286,7 +292,8 @@ src/
     ├── analyticsUtils.js       # sales/revenue/margin calculations
     ├── analyticsUtils.test.js
     ├── aiPipeline.js           # multi-agent orchestration: Gatekeeper → Coordinator → Specialist → Critic → Validator
-    ├── forecastUtils.js        # Gemini API, 24h Firestore cache
+    ├── gemini.js               # Firebase AI Logic wrapper (JSON mode) + JSON parsing
+    ├── forecastUtils.js        # demand forecast prompt, 24h Firestore cache
     └── printUtils.js           # shared browser print utility
 ```
 
