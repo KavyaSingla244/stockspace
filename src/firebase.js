@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { initializeAppCheck, ReCaptchaV3Provider } from "firebase/app-check";
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
 import { getFirestore, connectFirestoreEmulator } from "firebase/firestore";
 import { getAuth, connectAuthEmulator } from "firebase/auth";
 import { GoogleAuthProvider, GithubAuthProvider } from 'firebase/auth';
@@ -34,7 +34,9 @@ if (useEmulators) {
 // App Check proves requests come from this app, not a script reusing its
 // config. Once it's enforced for Firebase AI Logic in the console, Gemini
 // requests without a valid token are rejected.
-//  - Production: REACT_APP_RECAPTCHA_SITE_KEY = the reCAPTCHA v3 site key.
+//  - Production: REACT_APP_RECAPTCHA_SITE_KEY = the Fraud Defense (formerly
+//    reCAPTCHA Enterprise) site key. reCAPTCHA v3 "Classic" is deprecated
+//    and Firebase no longer accepts new Classic registrations.
 //  - Local dev:  REACT_APP_APPCHECK_DEBUG=true prints a debug token in the
 //    browser console; register it under App Check → Manage debug tokens.
 const recaptchaSiteKey = process.env.REACT_APP_RECAPTCHA_SITE_KEY;
@@ -44,7 +46,7 @@ if (!useEmulators && recaptchaSiteKey) {
     self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
   }
   initializeAppCheck(app, {
-    provider: new ReCaptchaV3Provider(recaptchaSiteKey),
+    provider: new ReCaptchaEnterpriseProvider(recaptchaSiteKey),
     isTokenAutoRefreshEnabled: true,
   });
 }
