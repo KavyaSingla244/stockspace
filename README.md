@@ -173,7 +173,7 @@ User query
 
 **Mocked Firestore in tests** — unit tests verify business logic, not Firebase's SDK. The suite runs in milliseconds with no network access, no Firebase project, and no credentials — including in CI.
 
-**No API key in the browser** — Gemini calls go through Firebase AI Logic (`firebase/ai`). Firebase's proxy adds the key it holds server-side, and App Check (reCAPTCHA v3) rejects requests that don't come from this app. A `prebuild` check refuses to build while a `REACT_APP_GEMINI_API_KEY` is set, because Create React App embeds *every* `REACT_APP_*` variable in the bundle wherever a library reads `process.env` as an object, and the Firebase SDK does. Removing the code isn't enough; the variable has to go too.
+**No API key in the browser** — Gemini calls go through Firebase AI Logic (`firebase/ai`). Firebase's proxy adds the key it holds server-side, and App Check (Fraud Defense, formerly reCAPTCHA Enterprise) rejects requests that don't come from this app. A `prebuild` check refuses to build while a `REACT_APP_GEMINI_API_KEY` is set, because Create React App embeds *every* `REACT_APP_*` variable in the bundle wherever a library reads `process.env` as an object, and the Firebase SDK does. Removing the code isn't enough; the variable has to go too.
 
 **Gemini 24h cache** — forecasts are written to `forecasts/{orgId}_{productId}` in Firestore after each Gemini call. Subsequent reads (Dashboard, Order Statement) hit the cache — Gemini is called at most once per product per day regardless of how many users are active.
 
@@ -206,7 +206,7 @@ REACT_APP_FIREBASE_PROJECT_ID=...
 REACT_APP_FIREBASE_STORAGE_BUCKET=...
 REACT_APP_FIREBASE_MESSAGING_SENDER_ID=...
 REACT_APP_FIREBASE_APP_ID=...
-REACT_APP_RECAPTCHA_SITE_KEY=...   # App Check (reCAPTCHA v3 site key, public by design)
+REACT_APP_RECAPTCHA_SITE_KEY=...   # App Check (Fraud Defense / reCAPTCHA Enterprise site key, public by design)
 ```
 
 There's no Gemini key here: the Gemini key is held by Firebase AI Logic in your Firebase project. Turn it on once in the Firebase console under **AI Logic → Get started**, and pick the **Gemini Developer API**. If a `REACT_APP_GEMINI_API_KEY` is set, `npm run build` refuses to run.
