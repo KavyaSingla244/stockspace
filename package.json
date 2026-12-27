@@ -3,56 +3,58 @@
   "version": "0.1.0",
   "private": true,
   "dependencies": {
+    "firebase": "^13.5.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "react-router-dom": "^7.18.8",
+    "read-excel-file": "^9.3.32",
+    "recharts": "^3.11.3",
+    "write-excel-file": "^4.1.23"
+  },
+  "scripts": {
+    "start": "vite",
+    "dev": "vite",
+    "prebuild": "node scripts/check-env.cjs",
+    "build": "vite build",
+    "preview": "vite preview --port 3000",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-stockspace \"node --test --test-concurrency=1 rules-tests/*.test.mjs\"",
+    "test:e2e": "playwright test",
+    "emulators": "firebase emulators:start --only auth,firestore --project demo-stockspace",
+    "start:emulators": "REACT_APP_USE_EMULATORS=true vite",
+    "e2e:serve": "REACT_APP_USE_EMULATORS=true vite build --outDir build-e2e && vite preview --outDir build-e2e --host 127.0.0.1 --port 3000 --strictPort"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@playwright/test": "1.63.0",
     "@testing-library/dom": "^10.4.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^13.5.0",
-    "firebase": "^12.14.0",
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7",
-    "react-router-dom": "^7.17.0",
-    "react-scripts": "5.0.1",
-    "recharts": "^3.8.1",
-    "web-vitals": "^2.1.4",
-    "xlsx": "^0.18.5"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-testing-library": "^7.16.3",
+    "firebase-tools": "^16.0.1",
+    "globals": "^17.15.1",
+    "jsdom": "^31.3.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   },
-  "scripts": {
-    "start": "react-scripts start",
-    "prebuild": "node scripts/check-env.js",
-    "build": "react-scripts build",
-    "test": "react-scripts test",
-    "eject": "react-scripts eject",
-    "test:rules": "firebase emulators:exec --only firestore --project demo-stockspace \"node --test --test-concurrency=1 rules-tests/*.test.mjs\"",
-    "emulators": "firebase emulators:start --only auth,firestore --project demo-stockspace",
-    "start:emulators": "REACT_APP_USE_EMULATORS=true react-scripts start"
-  },
-  "jest": {
-    "moduleNameMapper": {
-      "^firebase/firestore$": "<rootDir>/node_modules/firebase/firestore/dist/index.cjs.js",
-      "^firebase/auth$": "<rootDir>/node_modules/firebase/auth/dist/index.cjs.js",
-      "^firebase/app$": "<rootDir>/node_modules/firebase/app/dist/index.cjs.js"
-    }
-  },
-  "eslintConfig": {
-    "extends": [
-      "react-app",
-      "react-app/jest"
-    ]
-  },
-  "browserslist": {
-    "production": [
-      ">0.2%",
-      "not dead",
-      "not op_mini all"
-    ],
-    "development": [
-      "last 1 chrome version",
-      "last 1 firefox version",
-      "last 1 safari version"
-    ]
-  },
-  "devDependencies": {
-    "@firebase/rules-unit-testing": "^5.0.2",
-    "firebase-tools": "^14.27.0"
+  "type": "module",
+  "overrides": {
+    "es-toolkit": "^1.54.0",
+    "protobufjs": "^7.6.6"
   }
 }

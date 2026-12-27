@@ -14,14 +14,14 @@ describe('escapeHtml', () => {
 describe('printTable', () => {
   let written;
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers();
     written = '';
-    window.open = jest.fn(() => ({
-      document: { write: (h) => { written += h; }, close: jest.fn() },
-      focus: jest.fn(), print: jest.fn(), close: jest.fn(),
+    window.open = vi.fn(() => ({
+      document: { write: (h) => { written += h; }, close: vi.fn() },
+      focus: vi.fn(), print: vi.fn(), close: vi.fn(),
     }));
   });
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => vi.useRealTimers());
 
   test('user-supplied text cannot inject markup into the print window', () => {
     const payload = '<img src=x onerror=alert(1)>';

@@ -21,31 +21,31 @@ import {
 } from 'firebase/firestore';
 
 // Mock the firebase init module so we never touch a real project.
-// Jest automatically uses src/__mocks__/firebase.js for this.
-jest.mock('../firebase');
+// Vitest uses src/__mocks__/firebase.ts for this.
+vi.mock('../firebase');
 
 // Mock the Firestore SDK entirely — we only care that stockUtils calls
 // these functions correctly, not that Firestore itself works.
 //
 // IMPORTANT: react-scripts test enables `resetMocks: true` by default,
 // which wipes mock implementations before every single test — including
-// ones defined inline here. So this factory only declares bare jest.fn()s;
+// ones defined inline here. So this factory only declares bare vi.fn()s;
 // the actual behavior is (re)applied in beforeEach below, which runs
-// after Jest's automatic reset.
-jest.mock('firebase/firestore', () => ({
-  doc: jest.fn(),
-  collection: jest.fn(),
-  runTransaction: jest.fn(),
-  addDoc: jest.fn(),
-  serverTimestamp: jest.fn(),
-  deleteDoc: jest.fn(),
-  updateDoc: jest.fn(),
-  writeBatch: jest.fn(),
-  query: jest.fn(),
-  where: jest.fn(),
-  orderBy: jest.fn(),
-  getDocs: jest.fn(),
-  Timestamp: { fromDate: jest.fn() },
+// after the automatic reset.
+vi.mock('firebase/firestore', () => ({
+  doc: vi.fn(),
+  collection: vi.fn(),
+  runTransaction: vi.fn(),
+  addDoc: vi.fn(),
+  serverTimestamp: vi.fn(),
+  deleteDoc: vi.fn(),
+  updateDoc: vi.fn(),
+  writeBatch: vi.fn(),
+  query: vi.fn(),
+  where: vi.fn(),
+  orderBy: vi.fn(),
+  getDocs: vi.fn(),
+  Timestamp: { fromDate: vi.fn() },
 }));
 
 const baseProduct = { id: 'prod-1', name: 'Widget', group: 'Hardware' };
@@ -56,13 +56,13 @@ const orgId = 'org-1';
 // transaction object backed by the given starting stock value.
 function mockTransactionWithStock(stock, exists = true) {
   const txn = {
-    get: jest.fn().mockResolvedValue({
+    get: vi.fn().mockResolvedValue({
       exists: () => exists,
       data: () => ({ stock }),
     }),
-    update: jest.fn(),
-    set: jest.fn(),
-    delete: jest.fn(),
+    update: vi.fn(),
+    set: vi.fn(),
+    delete: vi.fn(),
   };
   runTransaction.mockImplementation(async (_db, cb) => cb(txn));
   return txn;
@@ -71,7 +71,7 @@ function mockTransactionWithStock(stock, exists = true) {
 beforeEach(() => {
   // Explicit reset (not relying on react-scripts' resetMocks default) so
   // this file behaves the same whether or not it's run via CRA.
-  jest.resetAllMocks();
+  vi.resetAllMocks();
   // doc(db, col, id) → that id; doc(collectionRef) → a fresh auto id, like Firestore.
   let autoId = 0;
   doc.mockImplementation((first, col, id) =>
@@ -241,7 +241,7 @@ describe('createProducts', () => {
   function mockBatches() {
     const batches = [];
     writeBatch.mockImplementation(() => {
-      const b = { set: jest.fn(), commit: jest.fn().mockResolvedValue(undefined) };
+      const b = { set: vi.fn(), commit: vi.fn().mockResolvedValue(undefined) };
       batches.push(b);
       return b;
     });
@@ -292,8 +292,8 @@ describe('syncProductNameInLogs', () => {
   test('updates only productName, in batches of 499', async () => {
     const docs = Array.from({ length: 600 }, (_, i) => ({ ref: `ref-${i}` }));
     getDocs.mockResolvedValue({ empty: false, docs });
-    const update = jest.fn();
-    const commit = jest.fn().mockResolvedValue(undefined);
+    const update = vi.fn();
+    const commit = vi.fn().mockResolvedValue(undefined);
     writeBatch.mockReturnValue({ update, commit });
 
     await syncProductNameInLogs('prod-1', 'New Name', orgId);

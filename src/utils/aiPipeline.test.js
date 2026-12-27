@@ -1,10 +1,10 @@
 import { generateJsonText } from './gemini';
 import { runGatekeeper, runQuickAnalysis, runDeepAnalysis } from './aiPipeline';
 
-jest.mock('../firebase');
-jest.mock('./gemini', () => ({
-  ...jest.requireActual('./gemini'),
-  generateJsonText: jest.fn(),
+vi.mock('../firebase');
+vi.mock('./gemini', async () => ({
+  ...await vi.importActual('./gemini'),
+  generateJsonText: vi.fn(),
 }));
 
 // Feed the agents scripted replies, in call order.
@@ -18,8 +18,8 @@ let n = 0;
 const uniq = (q) => `${q} #${++n}`; // the pipeline caches by query text
 
 beforeEach(() => {
-  jest.resetAllMocks();
-  jest.spyOn(global, 'setTimeout').mockImplementation((fn) => { fn(); return 0; }); // skip retry delay
+  vi.resetAllMocks();
+  vi.spyOn(global, 'setTimeout').mockImplementation((fn) => { fn(); return 0; }); // skip retry delay
 });
 afterEach(() => global.setTimeout.mockRestore());
 
