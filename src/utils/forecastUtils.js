@@ -8,7 +8,7 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 function geminiUrl() {
   const key = process.env.REACT_APP_GEMINI_API_KEY;
-return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
+  return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
 }
 
 // Single batch read for the whole org — one Firestore call instead of one per product.
@@ -69,6 +69,24 @@ async function setCachedForecast(orgId, productId, result) {
   }
 }
 
+// Rejects model output that doesn't match the expected shape, so a malformed
+// response is never cached for 24h or shown to the user as a real forecast.
+export function validateForecast(r) {
+  const isNum = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  if (!r || typeof r !== 'object') throw new Error('Forecast is not an object');
+  if (!isNum(r.avgDailyConsumption)) throw new Error('Invalid avgDailyConsumption');
+  if (!isNum(r.daysUntilStockout)) throw new Error('Invalid daysUntilStockout');
+  if (!isNum(r.recommendedOrderQty)) throw new Error('Invalid recommendedOrderQty');
+  if (!['high', 'medium', 'low'].includes(r.confidence)) throw new Error('Invalid confidence');
+  return {
+    avgDailyConsumption: r.avgDailyConsumption,
+    daysUntilStockout:   Math.floor(r.daysUntilStockout),
+    recommendedOrderQty: Math.round(r.recommendedOrderQty),
+    confidence:          r.confidence,
+    reason:              typeof r.reason === 'string' ? r.reason.slice(0, 120) : '',
+  };
+}
+
 export async function getForecastForProduct(product, salesHistory, orgId, forceFresh = false) {
   const cached = await getCachedForecast(orgId, product.id, forceFresh);
   if (cached) return { ...cached, fromCache: true };
@@ -115,32 +133,27 @@ Rules:
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
-        // 1. Bump maxOutputTokens much higher — thinking tokens don't count against output
-//    but the response itself needs room:
-generationConfig: { temperature: 0.1, maxOutputTokens: 1024 },
-
-// 2. Disable thinking entirely — we don't need it for simple JSON extraction:
-generationConfig: { 
-  temperature: 0.1, 
-  maxOutputTokens: 1024,
-  thinkingConfig: { thinkingBudget: 0 }
-},
+        // Thinking is disabled: this is plain JSON extraction and doesn't need it.
+        generationConfig: {
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          thinkingConfig: { thinkingBudget: 0 },
+        },
       }),
     });
 
-    if (!res.ok) throw new Error(`Gemini ${res.status}`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Gemini ${res.status}: ${body}`);
+    }
 
     const data = await res.json();
-  const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
 
-// strip markdown fences, grab only the first {...} block
-const match = raw.match(/\{[\s\S]*\}/);
-if (!match) throw new Error('No JSON object found in Gemini response');
-const result = JSON.parse(match[0]);
-if (!res.ok) {
-  const body = await res.text();
-  throw new Error(`Gemini ${res.status}: ${body}`);
-}
+    // Strip any markdown fences by taking the outermost {...} block.
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('No JSON object found in Gemini response');
+    const result = validateForecast(JSON.parse(match[0]));
 
     await setCachedForecast(orgId, product.id, result);
     return { ...result, fromCache: false };
