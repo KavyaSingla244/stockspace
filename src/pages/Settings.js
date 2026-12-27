@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { auth, db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
 import { updatePassword, reauthenticateWithCredential, EmailAuthProvider, signOut, deleteUser } from 'firebase/auth';
-import { doc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { doc, updateDoc } from 'firebase/firestore';
+import { deleteAccountData } from '../utils/accountUtils';
 
 function useIsMobile() {
   const [v, setV] = useState(() => window.innerWidth < 640);
@@ -281,7 +282,7 @@ function TabContent({ activeTab, isMobile, inputStyle, displayName, setDisplayNa
           <div style={{ ...card, borderColor: '#fecaca' }}>
             <h2 style={{ ...styles.cardTitle, color: '#ef4444' }}>Delete Account</h2>
             <p style={styles.cardSubtitle}>Permanently delete your account. This cannot be undone.</p>
-            <DeleteAccount currentUser={currentUser} orgId={orgId} userRole={userRole} isMobile={isMobile} />
+            <DeleteAccount currentUser={currentUser} orgId={orgId} isMobile={isMobile} />
           </div>
         </div>
       )}
@@ -289,7 +290,7 @@ function TabContent({ activeTab, isMobile, inputStyle, displayName, setDisplayNa
   );
 }
 
-function DeleteAccount({ currentUser, orgId, userRole, isMobile }) {
+function DeleteAccount({ currentUser, orgId, isMobile }) {
   const [step, setStep]         = useState('idle');
   const [password, setPassword] = useState('');
   const [error, setError]       = useState('');
@@ -301,8 +302,7 @@ function DeleteAccount({ currentUser, orgId, userRole, isMobile }) {
     try {
       const credential = EmailAuthProvider.credential(currentUser.email, password);
       await reauthenticateWithCredential(currentUser, credential);
-      await deleteDoc(doc(db, 'users', currentUser.uid));
-      if (userRole === 'admin') await deleteDoc(doc(db, 'organizations', orgId));
+      await deleteAccountData(currentUser.uid, orgId);
       await deleteUser(currentUser);
     } catch (err) {
       if (err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential')

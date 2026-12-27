@@ -12,19 +12,19 @@ Most businesses in India track inventory in WhatsApp messages, paper registers, 
 
 The tools that do exist fall into two categories: **too simple** (basic add/subtract with no audit trail, no roles, no analytics) or **too expensive and complex** (Zoho Inventory, Tally, Vyapar — built for accountants, not shop floor staff, and priced per user per month).
 
-StockSpace sits in the gap: a real multi-tenant SaaS with role-based access, a per-user audit trail, and an **agentic AI layer** for forecasting and search — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
+StockSpace sits in the gap: a real multi-tenant SaaS with database-enforced roles, a tamper-resistant audit trail, and an **agentic AI layer** for forecasting and search — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
 
 ### What makes it different
 
 | | Typical free tools | StockSpace |
 |---|---|---|
-| Multi-user with roles | ❌ single user or no role enforcement | ✅ Admin / Manager / Viewer roles |
-| Audit trail | ❌ last write wins, no history | ✅ append-only log, every change attributed to a user and written atomically with the stock change |
+| Multi-user with roles | ❌ single user or no role enforcement | ✅ Admin / Manager / Viewer, enforced by Firestore Security Rules |
+| Audit trail | ❌ last write wins, no history | ✅ append-only log, enforced by the rules: stock can't change without a matching entry, and entries can't be edited or deleted |
 | Low-stock alerting | ❌ generic threshold or none | ✅ per-product `minStock` separate from supplier MOQ |
 | Demand forecasting | ❌ none | ✅ Gemini AI predicts days-to-stockout from 14-day history |
 | Natural language search | ❌ none | ✅ multi-agent pipeline with self-critique and validation |
 | Mobile experience | ❌ squeezed desktop table | ✅ purpose-built card layouts for every page |
-| Data isolation | ❌ shared database, no tenancy | ✅ multi-tenant — every document is scoped to an `orgId` |
+| Data isolation | ❌ shared database, no tenancy | ✅ multi-tenant — every read and write is checked against the caller's org by the rules |
 | Transaction types | ❌ add / subtract | ✅ Sale, Restock, Write-off, Return, Adjustment — each tracked separately so analytics are meaningful |
 
 ---
@@ -123,16 +123,18 @@ User query
 - **Inline min stock editing** — click the threshold cell to edit in-table; Enter to save
 
 ### Multi-Tenancy & Security
-- Every product, log entry and user is scoped to an `orgId`, and all queries filter on it
-- Three roles: **Admin**, **Manager**, **Viewer**
-- Activity log is append-only in normal use; Admins can purge entries older than a chosen date, and renaming a product rewrites its name in past entries
+- **Security Rules are the backend** — `firestore.rules` checks every read and write against the caller's org and role, so a modified client gets the same answer as the real one. 39 emulator tests cover them (see Testing)
+- **Tenant isolation** — another org can't read, query or write your data, even by guessing document IDs
+- **Three roles** — **Admin** (everything), **Manager** (inventory), **Viewer** (read-only). Nobody can change their own role or org
+- **Invite links** — admins invite by email; the invitee creates their own login from a single-use link that fixes their org and role. A removed member loses access immediately
+- **Append-only audit log** — entries can't be edited or deleted by anyone, they're stamped with server time and the real caller, and a stock change is rejected unless a matching entry is written in the same transaction. The one allowed edit is refreshing a renamed product's name, and only to its actual current name
 - Everything users type is HTML-escaped before it goes into printed reports, which blocks stored XSS through product names or notes
 - OAuth error handling — benign popup events silently ignored; genuine failures surfaced clearly
 
 ### Reporting & Export
 - **Print-ready reports** — inventory snapshot, order statement, activity log, product history, analytics — all via a shared `printUtils.js`, zero PDF library, zero server roundtrip
 - **Excel export** — every table exports to `.xlsx` via SheetJS, respecting active filters
-- **Bulk Excel import** — with preview, row validation, duplicate detection, and batch Firestore writes (499 ops/batch)
+- **Bulk Excel import** — with preview, row validation, duplicate detection, and batched writes that commit each product together with its audit entry
 
 ### Analytics
 - **Sales Velocity** — units sold per product per day, bar chart, exportable
@@ -161,6 +163,10 @@ User query
 
 **Audit log written in the same transaction** — the log entry is written with `transaction.set` inside the same `runTransaction` as the stock update. If it used `addDoc` instead, the log write would sit outside the transaction: it could succeed when the stock update fails, and a transaction retry under contention would write duplicate entries.
 
+**Security Rules instead of a server** — Cloud Functions need the paid Blaze plan, so the free Spark plan's Security Rules act as the backend. They can do more than allow or deny: `getAfter()` lets a rule inspect the *whole* batch or transaction it belongs to. That's how the rules require an org and its founding admin profile to be created together, an invite to be consumed in the same batch that uses it, and a stock change to come with a matching log entry, which the product points to through `lastLogId`.
+
+**Invite links instead of admin-created accounts** — creating someone else's login from the browser signs the admin out and would need rules that let users set their own role. An invite instead fixes the org, role and email. Its random ID in the link is what grants access, and it's deleted in the same batch that uses it, so it works once.
+
 **Cursor-based pagination on logs** — historical data doesn't need real-time updates. `onSnapshot` on a large collection re-delivers the full result set on every change. `getDocs` + `startAfter()` fetches only the requested page once.
 
 **Client-side print** — writing clean HTML to a popup and calling `window.print()` hands rendering, pagination, and printer selection to the OS print pipeline. No PDF library, no server, works identically across browsers.
@@ -175,10 +181,9 @@ User query
 
 These are known gaps, listed openly. They're the next pieces of work:
 
-- **The Gemini key is in the client bundle.** `REACT_APP_*` variables are compiled into the JavaScript, so the key can be pulled out in the browser. Plan: move all LLM calls into a Cloud Function with per-org rate limiting.
-- **Firestore Security Rules aren't in this repo yet.** Role and tenant checks currently live in the client. Plan: commit `firestore.rules` and test it against the emulator with `@firebase/rules-unit-testing`.
-- **Adding a team member happens on the client.** `createUserWithEmailAndPassword` in the browser switches the admin's session to the new user, and removing a member doesn't delete their Auth account. Plan: an Admin SDK Cloud Function that creates the user, sets the role as a custom claim, and sends an invite.
-- **Signup isn't atomic.** The organization and user documents are two separate writes. Plan: a batched write, or create both in a Cloud Function.
+- **The Gemini key is in the client bundle.** `REACT_APP_*` variables are compiled into the JavaScript, so the key can be pulled out in the browser. Plan: switch to Firebase AI Logic (Gemini Developer API, free tier) behind App Check, so no key ships to the client. Until then, restrict the key to this site's domain and the Generative Language API in Google Cloud Console.
+- **A removed member's login still exists.** Removing them deletes their profile, which revokes all data access through the rules, but deleting the Auth account itself needs the Admin SDK.
+- **Products aren't yet guaranteed to be logged when they're created or deleted.** The app always writes the log entry in the same batch, but the rules enforce that only for stock *changes*.
 
 ---
 
@@ -203,10 +208,18 @@ REACT_APP_GEMINI_API_KEY=...
 ```
 
 ```bash
-npm start                                          # dev server
-npm test                                           # watch mode
-npm test -- --coverage --watchAll=false            # single run + coverage
-npm run build && firebase deploy                   # production deploy
+npm start                                          # dev server (your Firebase project)
+npm test                                           # unit tests, watch mode
+npm test -- --coverage --watchAll=false            # unit tests, single run + coverage
+npm run test:rules                                 # Security Rules tests on the emulator (needs Java 11+)
+npm run build && firebase deploy                   # production deploy (hosting + firestore.rules)
+```
+
+**Run the whole app locally with no Firebase project.** These start local Auth and Firestore emulators with `firestore.rules` applied, then point the app at them:
+
+```bash
+npm run emulators          # terminal 1
+npm run start:emulators    # terminal 2
 ```
 
 **Required Firebase services:** Firestore, Authentication (Email/Password + Google + GitHub), Hosting
@@ -218,20 +231,34 @@ npm run build && firebase deploy                   # production deploy
 ```
 Module                    | Lines | Branches | What it protects
 --------------------------|-------|----------|------------------
-utils/stockUtils.js       | 77.6% | 85%      | Transaction math, negative-stock guard, log written inside the transaction
+utils/stockUtils.js       | 95%   | 90.5%    | Transaction math, negative-stock guard, log written inside the transaction, lastLogId
+utils/accountUtils.js     | 100%  | 80.6%    | Signup/invite/deletion issue exactly the batches the rules expect
 utils/analyticsUtils.js   | 100%  | 93.6%    | Velocity, revenue, margin, dead-stock calculations
 utils/forecastUtils.js    | 68.5% | 60.9%    | Model-output validation, no caching of failed/malformed responses
 utils/printUtils.js       | 100%  | 90%      | HTML escaping of all user-supplied report content
-components/AddProductModal | 95.1% | 90%      | Duplicate detection, validation, Excel import parsing
+components/AddProductModal | 94.8% | 90.4%    | Duplicate detection, validation, Excel import parsing
 ```
 
-CI runs the full suite on every push and PR to `main` via GitHub Actions — no third-party service, free for public repositories.
+**Security Rules: 39 tests against the Firestore emulator** (`rules-tests/`). They use the same batches and transactions as the app, and cover:
+- tenant isolation (reads, queries and writes across orgs)
+- every role boundary
+- signup: you can't make yourself admin of an existing org
+- invites: you can't upgrade the role, reuse the link, or use someone else's link
+- the audit trail: stock can't change without a matching entry, entries can't be forged, edited or deleted
+- batch sizes the app relies on (249-product imports, 499-entry renames)
+
+To make sure the tests catch real problems, they were checked against deliberately weakened rules. With everything open, all 30 "must be denied" tests fail.
+
+CI runs both suites on every push and PR to `main` via GitHub Actions: unit tests, and rules tests on the emulator. No Firebase project or credentials needed.
 
 ---
 
 ## Project Structure
 
 ```
+firestore.rules                 # Security Rules — the app's backend
+rules-tests/
+└── firestore.rules.test.mjs    # 39 emulator tests for the rules
 src/
 ├── __mocks__/                  # Firestore mock for Jest
 ├── components/
@@ -247,13 +274,14 @@ src/
 │   ├── OrderStatement.js       # restock list with AI quantities
 │   ├── ActivityLog.js          # paginated log, NL search, multi-filter
 │   ├── Analytics.js            # velocity, revenue, margin, dead stock
-│   ├── UserManagement.js
+│   ├── UserManagement.js       # roles, invite links, pending invites
 │   ├── Settings.js
 │   ├── LandingPage.js
 │   ├── Login.js / Signup.js
 │   └── PrivacyPolicy.js / TermsOfService.js
 └── utils/
-    ├── stockUtils.js           # all Firestore writes, TRANSACTION_TYPES
+    ├── stockUtils.js           # inventory writes, TRANSACTION_TYPES
+    ├── accountUtils.js         # signup, invites, membership, account deletion
     ├── stockUtils.test.js
     ├── analyticsUtils.js       # sales/revenue/margin calculations
     ├── analyticsUtils.test.js

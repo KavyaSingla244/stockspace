@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, doc, updateDoc, deleteDoc, setDoc, query, where } from 'firebase/firestore';
-import { createUserWithEmailAndPassword } from 'firebase/auth';
-import { auth, db } from '../firebase';
+import { collection, onSnapshot, doc, updateDoc, query, where } from 'firebase/firestore';
+import { db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
+import { createInvite, revokeInvite, removeMember, inviteLink, InviteError } from '../utils/accountUtils';
 
 function useIsMobile() {
   const [v, setV] = useState(() => window.innerWidth < 640);
@@ -15,14 +15,15 @@ function useIsMobile() {
 }
 
 export default function UserManagement() {
-  const { userRole, orgId } = useAuth();
+  const { userRole, orgId, orgName, currentUser } = useAuth();
   const isMobile = useIsMobile();
   const [users, setUsers] = useState([]);
+  const [invites, setInvites] = useState([]);
   const [showAdd, setShowAdd] = useState(false);
-  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
   const [role, setRole] = useState('viewer');
+  const [newLink, setNewLink] = useState('');
+  const [copied, setCopied] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -36,6 +37,15 @@ export default function UserManagement() {
     return unsubscribe;
   }, [orgId]);
 
+  // Pending invites — only admins may list them (see firestore.rules).
+  useEffect(() => {
+    if (!orgId || userRole !== 'admin') return;
+    return onSnapshot(
+      query(collection(db, 'invites'), where('orgId', '==', orgId)),
+      snap => setInvites(snap.docs.map(d => ({ id: d.id, ...d.data() })))
+    );
+  }, [orgId, userRole]);
+
   if (userRole !== 'admin') {
     return (
       <div style={styles.denied}>
@@ -46,24 +56,31 @@ export default function UserManagement() {
     );
   }
 
-  const handleAddUser = async () => {
-    if (!name.trim() || !email.trim() || !password.trim()) { setError('All fields are required.'); return; }
-    if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
-    setLoading(true); setError(''); setSuccess('');
+  // People join by invite link rather than an admin creating their login:
+  // creating another user's account from the browser would sign the admin
+  // out, and would need the rules to let users pick their own role.
+  const handleInvite = async () => {
+    setLoading(true); setError(''); setSuccess(''); setNewLink('');
     try {
-      const result = await createUserWithEmailAndPassword(auth, email, password);
-      await setDoc(doc(db, 'users', result.user.uid), {
-        name: name.trim(), email: email.trim(), role, orgId, createdAt: new Date(),
-      });
-      setSuccess(`${name} has been added successfully.`);
-      setName(''); setEmail(''); setPassword(''); setRole('viewer');
-      setTimeout(() => { setSuccess(''); setShowAdd(false); }, 2000);
+      const id = await createInvite({ email, role, orgId, orgName, invitedBy: currentUser.uid });
+      setNewLink(inviteLink(id));
+      setSuccess(`Invite created for ${email.trim().toLowerCase()}. Send them this link:`);
+      setEmail(''); setRole('viewer');
     } catch (err) {
-      if (err.code === 'auth/email-already-in-use') setError('This email is already registered.');
-      else setError('Failed to create user. Try again.');
+      setError(err instanceof InviteError ? err.message : 'Failed to create invite. Try again.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const copyLink = async (link) => {
+    try { await navigator.clipboard.writeText(link); setCopied(link); setTimeout(() => setCopied(''), 2000); }
+    catch { window.prompt('Copy this invite link:', link); }
+  };
+
+  const handleRevoke = async (invite) => {
+    if (!window.confirm(`Revoke the invite for ${invite.email}?`)) return;
+    await revokeInvite(invite.id);
   };
 
   const handleRoleChange = async (userId, newRole) => {
@@ -72,7 +89,7 @@ export default function UserManagement() {
 
   const handleDelete = async (userId, userName) => {
     if (!window.confirm(`Remove ${userName} from your organization?`)) return;
-    await deleteDoc(doc(db, 'users', userId));
+    await removeMember(userId);
   };
 
   const roleBadge = (role) => {
@@ -98,6 +115,9 @@ export default function UserManagement() {
             </div>
           </div>
         </div>
+        {user.id === currentUser.uid ? (
+          <div style={m.cardFooter}><span style={m.youTag}>You · {user.role}</span></div>
+        ) : (
         <div style={m.cardFooter}>
           <select
             value={user.role}
@@ -112,6 +132,7 @@ export default function UserManagement() {
             Remove
           </button>
         </div>
+        )}
       </div>
     );
   };
@@ -128,36 +149,36 @@ export default function UserManagement() {
           onClick={() => setShowAdd(!showAdd)}
           style={showAdd ? styles.cancelBtn : styles.addBtn}
         >
-          {showAdd ? '✕ Cancel' : '+ Add User'}
+          {showAdd ? '✕ Cancel' : '+ Invite User'}
         </button>
       </div>
 
       {/* Add User Form */}
       {showAdd && (
         <div style={{ ...styles.formCard, padding: isMobile ? '16px' : '24px', marginBottom: '16px' }}>
-          <h3 style={styles.formTitle}>Add Team Member</h3>
-          <p style={styles.formSubtitle}>They'll receive login credentials to access StockSpace</p>
+          <h3 style={styles.formTitle}>Invite Team Member</h3>
+          <p style={styles.formSubtitle}>They'll get a link to create their own login and join {orgName || 'your organisation'}</p>
 
           {error && <div style={styles.error}>{error}</div>}
           {success && <div style={styles.successMsg}>{success}</div>}
+          {newLink && (
+            <div style={styles.linkRow}>
+              <input readOnly value={newLink} style={{ ...styles.input, fontSize: '13px' }} onFocus={e => e.target.select()} />
+              <button onClick={() => copyLink(newLink)} style={styles.copyBtn}>{copied === newLink ? 'Copied ✓' : 'Copy'}</button>
+            </div>
+          )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginBottom: '16px' }}>
-            {[
-              { label: 'Full Name', value: name, set: setName, placeholder: 'e.g. Rahul Sharma' },
-              { label: 'Email Address', value: email, set: setEmail, placeholder: 'rahul@example.com', type: 'email' },
-              { label: 'Password', value: password, set: setPassword, placeholder: 'Min 6 characters', type: 'password' },
-            ].map(field => (
-              <div key={field.label}>
-                <label style={styles.label}>{field.label}</label>
-                <input
-                  type={field.type || 'text'}
-                  value={field.value}
-                  onChange={e => field.set(e.target.value)}
-                  placeholder={field.placeholder}
-                  style={{ ...styles.input, fontSize: '16px' /* prevents iOS zoom */ }}
-                />
-              </div>
-            ))}
+            <div>
+              <label style={styles.label}>Email Address</label>
+              <input
+                type="email"
+                value={email}
+                onChange={e => setEmail(e.target.value)}
+                placeholder="rahul@example.com"
+                style={{ ...styles.input, fontSize: '16px' /* prevents iOS zoom */ }}
+              />
+            </div>
             <div>
               <label style={styles.label}>Role</label>
               <select value={role} onChange={e => setRole(e.target.value)} style={{ ...styles.input, fontSize: '16px' }}>
@@ -167,9 +188,30 @@ export default function UserManagement() {
               </select>
             </div>
           </div>
-          <button onClick={handleAddUser} disabled={loading} style={{ ...(loading ? styles.btnDisabled : styles.btn), width: isMobile ? '100%' : 'auto' }}>
-            {loading ? 'Creating account...' : 'Create User'}
+          <button onClick={handleInvite} disabled={loading || !email.trim()} style={{ ...(loading || !email.trim() ? styles.btnDisabled : styles.btn), width: isMobile ? '100%' : 'auto' }}>
+            {loading ? 'Creating invite...' : 'Create Invite Link'}
           </button>
+        </div>
+      )}
+
+      {/* Pending invites */}
+      {invites.length > 0 && (
+        <div style={{ ...styles.formCard, padding: isMobile ? '16px' : '20px', marginBottom: '16px' }}>
+          <h3 style={{ ...styles.formTitle, marginBottom: '12px' }}>Pending Invites ({invites.length})</h3>
+          {invites.map(inv => (
+            <div key={inv.id} style={styles.inviteRow}>
+              <div style={{ minWidth: 0 }}>
+                <p style={styles.inviteEmail}>{inv.email}</p>
+                <p style={styles.inviteRole}>{inv.role}</p>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                <button onClick={() => copyLink(inviteLink(inv.id))} style={styles.copyBtn}>
+                  {copied === inviteLink(inv.id) ? 'Copied ✓' : 'Copy link'}
+                </button>
+                <button onClick={() => handleRevoke(inv)} style={styles.deleteBtn}>Revoke</button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -228,6 +270,9 @@ export default function UserManagement() {
                     </td>
                     <td style={{ ...styles.td, color: '#64748b' }}>{user.email}</td>
                     <td style={styles.td}>
+                      {user.id === currentUser.uid ? (
+                        <span style={{ ...styles.roleSelect, display: 'inline-block', backgroundColor: badge.bg, color: badge.color, borderColor: badge.border, cursor: 'default' }}>{user.role} (you)</span>
+                      ) : (
                       <select
                         value={user.role}
                         onChange={e => handleRoleChange(user.id, e.target.value)}
@@ -237,9 +282,12 @@ export default function UserManagement() {
                         <option value="manager">Manager</option>
                         <option value="admin">Admin</option>
                       </select>
+                      )}
                     </td>
                     <td style={styles.td}>
-                      <button onClick={() => handleDelete(user.id, user.name)} style={styles.deleteBtn}>Remove</button>
+                      {user.id !== currentUser.uid && (
+                        <button onClick={() => handleDelete(user.id, user.name)} style={styles.deleteBtn}>Remove</button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -277,6 +325,7 @@ const m = {
     padding: '6px 12px', borderRadius: '20px', border: '1.5px solid',
     fontSize: '13px', fontWeight: '600', cursor: 'pointer', outline: 'none',
   },
+  youTag: { fontSize: '13px', color: '#64748b', textTransform: 'capitalize' },
   deleteBtn: {
     padding: '7px 16px', backgroundColor: 'transparent',
     border: '1.5px solid #fecaca', color: '#ef4444',
@@ -314,6 +363,11 @@ const styles = {
   avatar: { width: '32px', height: '32px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#3b82f6', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '13px', fontWeight: '700', flexShrink: 0 },
   roleSelect: { padding: '5px 12px', borderRadius: '20px', border: '1.5px solid', fontSize: '13px', fontWeight: '600', cursor: 'pointer', outline: 'none' },
   deleteBtn: { padding: '6px 14px', backgroundColor: 'transparent', border: '1.5px solid #fecaca', color: '#ef4444', borderRadius: '8px', fontSize: '12px', cursor: 'pointer', fontWeight: '500' },
+  linkRow: { display: 'flex', gap: '8px', marginBottom: '16px' },
+  copyBtn: { padding: '6px 14px', backgroundColor: '#eff6ff', border: '1.5px solid #bfdbfe', color: '#3b82f6', borderRadius: '8px', fontSize: '12px', cursor: 'pointer', fontWeight: '600', whiteSpace: 'nowrap' },
+  inviteRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '10px 0', borderTop: '1px solid #f1f5f9' },
+  inviteEmail: { fontSize: '14px', color: '#1e293b', fontWeight: '500', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  inviteRole: { fontSize: '12px', color: '#64748b', textTransform: 'capitalize' },
   denied: { textAlign: 'center', padding: '80px 24px', backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0', boxShadow: '0 1px 4px rgba(0,0,0,0.06)' },
   deniedIcon: { fontSize: '48px', marginBottom: '16px' },
   deniedTitle: { fontSize: '18px', fontWeight: '600', color: '#1e293b', marginBottom: '8px' },
