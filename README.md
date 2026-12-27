@@ -12,19 +12,19 @@ Most businesses in India track inventory in WhatsApp messages, paper registers, 
 
 The tools that do exist fall into two categories: **too simple** (basic add/subtract with no audit trail, no roles, no analytics) or **too expensive and complex** (Zoho Inventory, Tally, Vyapar — built for accountants, not shop floor staff, and priced per user per month).
 
-StockSpace sits in the gap: a real multi-tenant SaaS with proper role enforcement, a tamper-proof audit trail, and an **agentic AI layer** for forecasting and search — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
+StockSpace sits in the gap: a real multi-tenant SaaS with role-based access, a per-user audit trail, and an **agentic AI layer** for forecasting and search — but with a UI that a shop manager can use without training, accessible from any phone, and free to use.
 
 ### What makes it different
 
 | | Typical free tools | StockSpace |
 |---|---|---|
-| Multi-user with roles | ❌ single user or no role enforcement | ✅ Admin / Manager / Viewer, enforced at DB level |
-| Audit trail | ❌ last write wins, no history | ✅ immutable log, every change attributed to a user |
+| Multi-user with roles | ❌ single user or no role enforcement | ✅ Admin / Manager / Viewer roles |
+| Audit trail | ❌ last write wins, no history | ✅ append-only log, every change attributed to a user and written atomically with the stock change |
 | Low-stock alerting | ❌ generic threshold or none | ✅ per-product `minStock` separate from supplier MOQ |
 | Demand forecasting | ❌ none | ✅ Gemini AI predicts days-to-stockout from 14-day history |
 | Natural language search | ❌ none | ✅ multi-agent pipeline with self-critique and validation |
 | Mobile experience | ❌ squeezed desktop table | ✅ purpose-built card layouts for every page |
-| Data isolation | ❌ shared database, no tenancy | ✅ true multi-tenant — orgs are cryptographically isolated |
+| Data isolation | ❌ shared database, no tenancy | ✅ multi-tenant — every document is scoped to an `orgId` |
 | Transaction types | ❌ add / subtract | ✅ Sale, Restock, Write-off, Return, Adjustment — each tracked separately so analytics are meaningful |
 
 ---
@@ -117,15 +117,16 @@ User query
 
 ### Core Inventory
 - **5 transaction types** — Restock, Sale, Write-off, Return, Adjustment — each with correct direction, color coding, and audit trail entry
-- **Real-time stock updates** — atomic Firestore transactions prevent race conditions across concurrent users
+- **Real-time stock updates** — each stock change and its audit-log entry are written in a single Firestore transaction, so concurrent updates can't lose writes and a log entry can't exist without its stock change (or vice versa)
 - **Negative stock protection** — blocked at the transaction level, not just the UI
 - **Transaction notes** — optional free-text note per update (200 char); shown in history and log
 - **Inline min stock editing** — click the threshold cell to edit in-table; Enter to save
 
 ### Multi-Tenancy & Security
-- Every org's data is fully isolated — `orgId` scoped at both app and Firestore Security Rules level
-- Three roles enforced server-side: **Admin**, **Manager**, **Viewer**
-- Activity log is **permanently immutable** — `update` and `delete` blocked at rules level for all roles
+- Every product, log entry and user is scoped to an `orgId`, and all queries filter on it
+- Three roles: **Admin**, **Manager**, **Viewer**
+- Activity log is append-only in normal use; Admins can purge entries older than a chosen date, and renaming a product rewrites its name in past entries
+- Everything users type is HTML-escaped before it goes into printed reports, which blocks stored XSS through product names or notes
 - OAuth error handling — benign popup events silently ignored; genuine failures surfaced clearly
 
 ### Reporting & Export
@@ -158,7 +159,7 @@ User query
 
 **`minStock` vs `MOQ`** — MOQ is a supplier constraint (minimum you must order). It has no relationship to when stock is "low." Conflating them, as most simple tools do, produces incorrect alerts. `minStock` is a separate per-product operational threshold with MOQ as fallback.
 
-**Immutable audit log** — `update` and `delete` are blocked at Firestore rules level, not just the UI. No client code can bypass this regardless of role.
+**Audit log written in the same transaction** — the log entry is written with `transaction.set` inside the same `runTransaction` as the stock update. If it used `addDoc` instead, the log write would sit outside the transaction: it could succeed when the stock update fails, and a transaction retry under contention would write duplicate entries.
 
 **Cursor-based pagination on logs** — historical data doesn't need real-time updates. `onSnapshot` on a large collection re-delivers the full result set on every change. `getDocs` + `startAfter()` fetches only the requested page once.
 
@@ -167,6 +168,17 @@ User query
 **Mocked Firestore in tests** — unit tests verify business logic, not Firebase's SDK. The suite runs in milliseconds with no network access, no Firebase project, and no credentials — including in CI.
 
 **Gemini 24h cache** — forecasts are written to `forecasts/{orgId}_{productId}` in Firestore after each Gemini call. Subsequent reads (Dashboard, Order Statement) hit the cache — Gemini is called at most once per product per day regardless of how many users are active.
+
+---
+
+## Known Limitations & Roadmap
+
+These are known gaps, listed openly. They're the next pieces of work:
+
+- **The Gemini key is in the client bundle.** `REACT_APP_*` variables are compiled into the JavaScript, so the key can be pulled out in the browser. Plan: move all LLM calls into a Cloud Function with per-org rate limiting.
+- **Firestore Security Rules aren't in this repo yet.** Role and tenant checks currently live in the client. Plan: commit `firestore.rules` and test it against the emulator with `@firebase/rules-unit-testing`.
+- **Adding a team member happens on the client.** `createUserWithEmailAndPassword` in the browser switches the admin's session to the new user, and removing a member doesn't delete their Auth account. Plan: an Admin SDK Cloud Function that creates the user, sets the role as a custom claim, and sends an invite.
+- **Signup isn't atomic.** The organization and user documents are two separate writes. Plan: a batched write, or create both in a Cloud Function.
 
 ---
 
@@ -206,9 +218,11 @@ npm run build && firebase deploy                   # production deploy
 ```
 Module                    | Lines | Branches | What it protects
 --------------------------|-------|----------|------------------
-utils/stockUtils.js       | 100%  | 93.3%    | Transaction math, negative-stock guard, audit log correctness
-utils/analyticsUtils.js   | 98.6% | 93.6%    | Velocity, revenue, margin, dead-stock calculations
-components/AddProductModal | 92.6% | 90%      | Duplicate detection, validation, Excel import parsing
+utils/stockUtils.js       | 77.6% | 85%      | Transaction math, negative-stock guard, log written inside the transaction
+utils/analyticsUtils.js   | 100%  | 93.6%    | Velocity, revenue, margin, dead-stock calculations
+utils/forecastUtils.js    | 68.5% | 60.9%    | Model-output validation, no caching of failed/malformed responses
+utils/printUtils.js       | 100%  | 90%      | HTML escaping of all user-supplied report content
+components/AddProductModal | 95.1% | 90%      | Duplicate detection, validation, Excel import parsing
 ```
 
 CI runs the full suite on every push and PR to `main` via GitHub Actions — no third-party service, free for public repositories.

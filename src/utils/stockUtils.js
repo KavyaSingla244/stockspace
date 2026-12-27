@@ -15,7 +15,10 @@ export const TRANSACTION_TYPES = {
   delete:     { label: 'Deleted',    direction: -1, color: '#dc2626', bg: '#fef2f2', description: 'Product removed from inventory' },
 };
 
-// ← added `note = ''` parameter
+// Applies a stock movement and writes its audit-log entry in ONE Firestore
+// transaction: either both land or neither does. The log write goes through
+// `transaction.set` (not `addDoc`), so a transaction retry under contention
+// cannot leave duplicate or orphaned log entries.
 export async function updateStock(product, quantity, transactionType, user, orgId, note = '') {
   const productRef = doc(db, 'products', product.id);
 
@@ -25,12 +28,12 @@ export async function updateStock(product, quantity, transactionType, user, orgI
   const txn = TRANSACTION_TYPES[transactionType];
   if (!txn) throw new Error('Invalid transaction type.');
 
-  // ← moved BEFORE runTransaction so it throws synchronously-ish
-  // (actually fine inside too, but this matches test ordering expectations)
-  const rawQty = parseInt(quantity);
+  const rawQty = parseInt(quantity, 10);
 
   if (transactionType !== 'adjustment' && rawQty <= 0)
     throw new Error('Quantity must be a positive number.');
+
+  const trimmedNote = note?.trim();
 
   await runTransaction(db, async (transaction) => {
     const productDoc = await transaction.get(productRef);
@@ -49,8 +52,6 @@ export async function updateStock(product, quantity, transactionType, user, orgI
 
     transaction.update(productRef, { stock: currentStock + delta });
 
-    // ← build log entry, conditionally include notes
-    const trimmedNote = note?.trim();
     const logEntry = {
       orgId,
       productId:    product.id,
@@ -65,9 +66,9 @@ export async function updateStock(product, quantity, transactionType, user, orgI
       newStock:     currentStock + delta,
       timestamp:    serverTimestamp(),
     };
-    if (trimmedNote) logEntry.notes = trimmedNote;  // ← only added if non-empty
+    if (trimmedNote) logEntry.notes = trimmedNote;
 
-    await addDoc(collection(db, 'activityLog'), logEntry);
+    transaction.set(doc(collection(db, 'activityLog')), logEntry);
   });
 }
 
@@ -88,21 +89,33 @@ export async function updateMinStock(productId, minStock) {
   await updateDoc(doc(db, 'products', productId), { minStock: Number(minStock) });
 }
 
+// Deletes the product and logs the removal atomically. Stock is read inside
+// the transaction so the log records the real final count, not a possibly
+// stale value from the UI.
 export async function deleteProduct(product, user, orgId) {
-  await deleteDoc(doc(db, 'products', product.id));
-  await addDoc(collection(db, 'activityLog'), {
-    orgId,
-    productId:    product.id,
-    productName:  product.name,
-    productGroup: product.group,
-    userId:       user.uid,
-    userName:     user.displayName || user.email,
-    transactionType: 'delete',
-    delta:    -product.stock,
-    quantity:  product.stock,
-    oldStock:  product.stock,
-    newStock:  0,
-    timestamp: serverTimestamp(),
+  const productRef = doc(db, 'products', product.id);
+
+  await runTransaction(db, async (transaction) => {
+    const productDoc = await transaction.get(productRef);
+    if (!productDoc.exists()) throw new Error('Product not found.');
+
+    const stock = productDoc.data().stock ?? 0;
+
+    transaction.delete(productRef);
+    transaction.set(doc(collection(db, 'activityLog')), {
+      orgId,
+      productId:    product.id,
+      productName:  product.name,
+      productGroup: product.group,
+      userId:       user.uid,
+      userName:     user.displayName || user.email,
+      transactionType: 'delete',
+      delta:    -stock,
+      quantity:  stock,
+      oldStock:  stock,
+      newStock:  0,
+      timestamp: serverTimestamp(),
+    });
   });
 }
 

@@ -61,6 +61,8 @@ function mockTransactionWithStock(stock, exists = true) {
       data: () => ({ stock }),
     }),
     update: jest.fn(),
+    set: jest.fn(),
+    delete: jest.fn(),
   };
   runTransaction.mockImplementation(async (_db, cb) => cb(txn));
   return txn;
@@ -121,7 +123,7 @@ describe('updateStock', () => {
     await updateStock(baseProduct, '20', 'restock', baseUser, orgId);
 
     expect(txn.update).toHaveBeenCalledWith(expect.anything(), { stock: 70 });
-    expect(addDoc).toHaveBeenCalledWith(
+    expect(txn.set).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         transactionType: 'restock',
@@ -133,6 +135,21 @@ describe('updateStock', () => {
     );
   });
 
+  test('writes the activity log inside the transaction, never via addDoc', async () => {
+    const txn = mockTransactionWithStock(50);
+    await updateStock(baseProduct, '5', 'sale', baseUser, orgId);
+    expect(txn.set).toHaveBeenCalledTimes(1);
+    expect(addDoc).not.toHaveBeenCalled();
+  });
+
+  test('writes no log entry when the stock check fails', async () => {
+    const txn = mockTransactionWithStock(3);
+    await expect(updateStock(baseProduct, '10', 'sale', baseUser, orgId)).rejects.toThrow();
+    expect(txn.update).not.toHaveBeenCalled();
+    expect(txn.set).not.toHaveBeenCalled();
+    expect(addDoc).not.toHaveBeenCalled();
+  });
+
   test('decreases stock on sale', async () => {
     const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '20', 'sale', baseUser, orgId);
@@ -140,27 +157,27 @@ describe('updateStock', () => {
   });
 
   test('falls back to email when displayName is missing', async () => {
-    mockTransactionWithStock(50);
+    const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '5', 'restock', { uid: 'u2', email: 'no-name@example.com' }, orgId);
-    expect(addDoc).toHaveBeenCalledWith(
+    expect(txn.set).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ userName: 'no-name@example.com' })
     );
   });
 
   test('includes a trimmed note when one is provided', async () => {
-    mockTransactionWithStock(50);
+    const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '5', 'restock', baseUser, orgId, '  shipment delayed  ');
-    expect(addDoc).toHaveBeenCalledWith(
+    expect(txn.set).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ notes: 'shipment delayed' })
     );
   });
 
   test('omits the notes field entirely when note is blank', async () => {
-    mockTransactionWithStock(50);
+    const txn = mockTransactionWithStock(50);
     await updateStock(baseProduct, '5', 'restock', baseUser, orgId, '   ');
-    const loggedEntry = addDoc.mock.calls[0][1];
+    const loggedEntry = txn.set.mock.calls[0][1];
     expect(loggedEntry).not.toHaveProperty('notes');
   });
 });
@@ -180,12 +197,16 @@ describe('updateMinStock', () => {
 });
 
 describe('deleteProduct', () => {
-  test('deletes the product and logs a matching delete entry', async () => {
-    const product = { id: 'prod-1', name: 'Widget', group: 'Hardware', stock: 12 };
+  test('deletes the product and logs it in the same transaction, using the stock read there', async () => {
+    const txn = mockTransactionWithStock(12);
+    // UI copy is stale (says 9); the log must record the transaction's read (12).
+    const product = { id: 'prod-1', name: 'Widget', group: 'Hardware', stock: 9 };
     await deleteProduct(product, baseUser, orgId);
 
-    expect(deleteDoc).toHaveBeenCalled();
-    expect(addDoc).toHaveBeenCalledWith(
+    expect(txn.delete).toHaveBeenCalledTimes(1);
+    expect(deleteDoc).not.toHaveBeenCalled();
+    expect(addDoc).not.toHaveBeenCalled();
+    expect(txn.set).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         transactionType: 'delete',
@@ -195,6 +216,13 @@ describe('deleteProduct', () => {
         newStock: 0,
       })
     );
+  });
+
+  test('rejects without writing anything when the product is already gone', async () => {
+    const txn = mockTransactionWithStock(0, false);
+    await expect(deleteProduct({ id: 'prod-1' }, baseUser, orgId)).rejects.toThrow('Product not found.');
+    expect(txn.delete).not.toHaveBeenCalled();
+    expect(txn.set).not.toHaveBeenCalled();
   });
 });
 
