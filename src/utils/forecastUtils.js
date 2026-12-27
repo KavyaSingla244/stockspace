@@ -3,13 +3,9 @@ import {
   doc, getDoc, setDoc, Timestamp
 } from 'firebase/firestore';
 import { db } from '../firebase';
+import { generateJsonText, parseJsonObject } from './gemini';
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-
-function geminiUrl() {
-  const key = process.env.REACT_APP_GEMINI_API_KEY;
-  return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
-}
 
 // Single batch read for the whole org — one Firestore call instead of one per product.
 export async function fetchOrgSalesHistory(orgId) {
@@ -128,32 +124,10 @@ Rules:
 - reason: plain English, max 12 words`;
 
   try {
-    const res = await fetch(geminiUrl(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        // Thinking is disabled: this is plain JSON extraction and doesn't need it.
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: 1024,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      }),
-    });
+    // Via Firebase AI Logic (see gemini.js), so no API key is in the app.
+    const raw = await generateJsonText(prompt, { maxOutputTokens: 1024, temperature: 0.1 });
 
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`Gemini ${res.status}: ${body}`);
-    }
-
-    const data = await res.json();
-    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-
-    // Strip any markdown fences by taking the outermost {...} block.
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (!match) throw new Error('No JSON object found in Gemini response');
-    const result = validateForecast(JSON.parse(match[0]));
+    const result = validateForecast(parseJsonObject(raw));
 
     await setCachedForecast(orgId, product.id, result);
     return { ...result, fromCache: false };

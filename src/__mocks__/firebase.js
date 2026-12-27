@@ -10,6 +10,7 @@
 // auth provider), add it here too, or any test mocking this module will
 // get `undefined` for that export instead of a real failure pointing here.
 
+export const app = {};
 export const db = {};
 
 export const auth = {

@@ -2,51 +2,17 @@
 // Multi-agent orchestration: Gatekeeper → Quick/Deep → Critic → Validator
 // All agents are isolated Gemini calls with single responsibilities.
 
-const GEMINI_URL = () => {
-  const key = process.env.REACT_APP_GEMINI_API_KEY;
-  return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
-};
+import { generateJsonText, parseJsonObject } from './gemini';
 
 // ── Core Gemini caller ────────────────────────────────────────────────────────
+// Goes through Firebase AI Logic (see gemini.js), so no API key is in the app.
 async function callGemini(prompt, maxTokens = 500) {
   let lastError;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(GEMINI_URL(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0,
-            maxOutputTokens: maxTokens,
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(`Gemini ${res.status}: ${body}`);
-      }
-      const data = await res.json();
-      const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const raw = await generateJsonText(prompt, { maxOutputTokens: maxTokens, temperature: 0 });
 
-      // Try the first (non-greedy) JSON block first
-      const match = raw.match(/\{[\s\S]*?\}/);
-      if (!match) {
-        console.warn('No JSON block in Gemini response, raw:', raw.substring(0, 200));
-        throw new Error('No JSON in response');
-      }
-      try {
-        return JSON.parse(match[0]);
-      } catch (parseErr) {
-        // Fall back: try every {...} substring greedily until one parses
-        const allMatches = raw.match(/\{[\s\S]*\}/g) || [];
-        for (const m of allMatches) {
-          try { return JSON.parse(m); } catch { /* keep trying */ }
-        }
-        throw new Error(`JSON parse failed: ${raw.substring(0, 100)}`);
-      }
+      return parseJsonObject(raw);
     } catch (err) {
       lastError = err;
       if (attempt === 0) await new Promise(r => setTimeout(r, 1500));
